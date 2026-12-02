@@ -53,27 +53,18 @@ def default_em_2d(
 ) -> FlowPipeline:
   """Default flow pipeline configuration for EM 2D data."""
 
-  reconcile_missing_flows = utils.update_dataclass(
-      em_2d.reconcile_flows_config(),
-      {
-          'multi_section': True,
-          'max_magnitude': 0,
-          'max_deviation': 10,
-          'max_gradient': 10,
-          'min_patch_size': 400,
-          'base_delta_z': 1,
-      },
+  ef_stage = overrides.get('estimate_flow') if overrides else None
+  ef_overrides = (
+      ef_stage.get('config')
+      if isinstance(ef_stage, dict) and isinstance(ef_stage.get('config'), dict)
+      else None
   )
-
-  estimate_flow_config = em_2d.estimate_flow_config()
-  if (
-      overrides is not None
-      and 'estimate_flow' in overrides
-      and 'config' in overrides['estimate_flow']
-  ):
-    estimate_flow_config = utils.update_dataclass(
-        estimate_flow_config, overrides['estimate_flow']['config']
-    )
+  emf_ov = overrides.get('estimate_missing_flow') if overrides else None
+  emf_overrides = emf_ov if isinstance(emf_ov, dict) else None
+  estimate_flow_config = em_2d.estimate_flow_config(ef_overrides)
+  estimate_missing_flow_config = em_2d.estimate_missing_flow_config(
+      emf_overrides
+  )
   config = FlowPipeline(
       estimate_flow=EstimateFlowStage(
           config=estimate_flow_config,
@@ -87,8 +78,8 @@ def default_em_2d(
           delete_existing=False,
       ),
       reconcile_flows=em_2d.reconcile_flows_config(),
-      estimate_missing_flow=em_2d.estimate_missing_flow_config(),
-      reconcile_missing_flows=reconcile_missing_flows,
+      estimate_missing_flow=estimate_missing_flow_config,
+      reconcile_missing_flows=em_2d.reconcile_missing_flows_config(),
   )
   if overrides is not None:
     config = utils.update_dataclass(config, overrides)

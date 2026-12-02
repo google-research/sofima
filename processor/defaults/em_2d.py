@@ -14,6 +14,7 @@
 # limitations under the License.
 """Default configurations for 2D EM processors."""
 
+import dataclasses
 from typing import Any
 
 from connectomics.common import utils
@@ -37,10 +38,15 @@ def estimate_flow_config(
       mask_configs=None,
       mask_only_for_patch_selection=True,
       selection_mask_configs=None,
-      batch_size=1024,
+      batch_size=4096,
+      max_shift=80,
   )
   if overrides is not None:
     config = utils.update_dataclass(config, overrides)
+    if 'max_shift' not in overrides:
+      config = dataclasses.replace(config, max_shift=config.patch_size // 2)
+    if 'batch_size' not in overrides and config.max_shift is None:
+      config = dataclasses.replace(config, batch_size=1024)
   return config
 
 
@@ -81,14 +87,23 @@ def estimate_missing_flow_config(
       min_peak_ratio=1.6,
       min_peak_sharpness=1.6,
       max_magnitude=40,
-      batch_size=1024,
+      batch_size=4096,
       image_volinfo=None,
       image_cache_bytes=int(1e9),
       mask_cache_bytes=int(1e9),
       search_radius=0,
+      max_shift=80,
   )
   if overrides is not None:
     config = utils.update_dataclass(config, overrides)
+    if 'max_shift' not in overrides:
+      config = dataclasses.replace(
+          config, max_shift=config.patch_size // 2 + config.search_radius
+      )
+    if 'batch_size' not in overrides and (
+        config.max_shift is None or config.search_radius > 0
+    ):
+      config = dataclasses.replace(config, batch_size=1024)
   return config
 
 
@@ -168,13 +183,6 @@ def relax_mesh_config(
   if overrides is not None:
     config = utils.update_dataclass(config, overrides)
   return config
-
-
-subvolume_processor.register_default_config(
-    subvolume_processor.DefaultConfigType.EM_2D,
-    flow.EstimateFlow.Config,
-    estimate_flow_config,
-)
 
 
 def within_block_config(

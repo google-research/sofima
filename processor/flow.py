@@ -29,15 +29,29 @@ from connectomics.volume import metadata
 from connectomics.volume import subvolume
 from connectomics.volume import subvolume_processor
 import dataclasses_json
+import jax
+import jax.numpy as jnp
 import numpy as np
-from scipy import interpolate
 from sofima import flow_field
 from sofima import flow_utils
 from sofima import map_utils
 
 
 Subvolume = subvolume.Subvolume
-SubvolumeOrMany = Subvolume | list[Subvolume]
+
+
+def _nearest_1d_indices(
+    src: np.ndarray, dst: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+  """Returns nearest-neighbor indices in `src` and OOB mask for 1D `dst`."""
+  if src.size >= 2:
+    idx = np.clip(np.searchsorted(src, dst, side='right') - 1, 0, src.size - 2)
+    frac = (dst - src[idx]) / (src[idx + 1] - src[idx])
+    nn = np.where(frac <= 0.5, idx, idx + 1)
+  else:
+    nn = np.zeros(dst.shape, dtype=np.intp)
+  oob = (dst < src[0]) | (dst > src[-1])
+  return nn, oob
 
 
 class EstimateFlow(subvolume_processor.SubvolumeProcessor):
@@ -83,6 +97,10 @@ class EstimateFlow(subvolume_processor.SubvolumeProcessor):
         computed; this mask should have the same resolution and geometry as the
         output flow volume.
       batch_size: Max number of patches to process in parallel.
+      max_shift: Optional max shift magnitude in pixels along each axis; enables
+        Overlap-Save cross-correlation and multi-Z tile batching.
+      use_multi_device: Whether to shard macro-tiles across all local JAX
+        devices when max_shift is set.
     """
 
     patch_size: int
@@ -91,8 +109,10 @@ class EstimateFlow(subvolume_processor.SubvolumeProcessor):
     fixed_current: bool
     mask_configs: str | mask_lib.MaskConfigs | None
     mask_only_for_patch_selection: bool
-    selection_mask_configs: mask_lib.MaskConfigs | None
+    selection_mask_configs: str | mask_lib.MaskConfigs | None
     batch_size: int
+    max_shift: int | None = None
+    use_multi_device: bool = False
 
   _config: Config
 
@@ -160,7 +180,7 @@ class EstimateFlow(subvolume_processor.SubvolumeProcessor):
     psize[:2] *= self._config.stride
     return psize
 
-  def process(self, subvol: Subvolume) -> SubvolumeOrMany:
+  def process(self, subvol: Subvolume) -> Subvolume:
     box = subvol.bbox
     input_ndarray = subvol.data
     beam_utils.counter(self.namespace, 'subvolumes-started').inc()
@@ -181,54 +201,46 @@ class EstimateFlow(subvolume_processor.SubvolumeProcessor):
             self._config.selection_mask_configs, sel_box
         )
 
-    def _estimate_flow(z_prev, z_curr):
-      mask_prev = mask_curr = None
-      prev = image[z_prev, ...]
-      curr = image[z_curr, ...]
-
-      if mask is not None:
-        mask_prev = mask[z_prev, ...]
-        mask_curr = mask[z_curr, ...]
-
-      smask = None
-      if sel_mask is not None:
-        smask = sel_mask[z_curr, ...]
-
-      return mfc.flow_field(
-          prev,
-          curr,
-          self._config.patch_size,
-          self._config.stride,
-          mask_prev,
-          mask_curr,
-          mask_only_for_patch_selection=self._config.mask_only_for_patch_selection,
-          selection_mask=smask,
-          batch_size=self._config.batch_size,
-      )
-
     with beam_utils.timer_counter(self.namespace, 'flow'):
-      mfc = flow_field.JAXMaskedXCorrWithStatsCalculator()
-      flows = []
-
+      mfc = flow_field.JAXMaskedXCorrWithStatsCalculator(
+          max_shift=self._config.max_shift,
+          use_multi_device=self._config.use_multi_device,
+      )
       if self._config.fixed_current:
         if self._config.z_stride > 0:
-          rng = range(0, image.shape[0] - 1)
           z_curr = image.shape[0] - 1
+          z_pairs = [
+              (z_prev, z_curr) for z_prev in range(0, image.shape[0] - 1)
+          ]
         else:
-          rng = range(1, image.shape[0])
           z_curr = 0
-        for z_prev in rng:
-          flows.append(_estimate_flow(z_prev, z_curr))
+          z_pairs = [(z_prev, z_curr) for z_prev in range(1, image.shape[0])]
       else:
         if self._config.z_stride > 0:
           rng = range(0, image.shape[0] - self._config.z_stride)
         else:
           rng = range(-self._config.z_stride, image.shape[0])
+        z_pairs = [(z, z + self._config.z_stride) for z in rng]
 
-        for z in rng:
-          flows.append(_estimate_flow(z, z + self._config.z_stride))
-
-    ret = np.array(flows)
+      sel_masks = (
+          [sel_mask[zc, ...] for _, zc in z_pairs]
+          if sel_mask is not None
+          else None
+      )
+      ret_czyx = np.asarray(
+          mfc.flow_field_z_stack(
+              image,
+              z_pairs,
+              self._config.patch_size,
+              self._config.stride,
+              mask_stack=mask,
+              mask_only_for_patch_selection=(
+                  self._config.mask_only_for_patch_selection
+              ),
+              selection_masks=sel_masks,
+              batch_size=self._config.batch_size,
+          )
+      )
 
     # Output starts at:
     #   Δz > 0: box.start.z + Δz
@@ -236,13 +248,13 @@ class EstimateFlow(subvolume_processor.SubvolumeProcessor):
     out_box = self.crop_box(box)
     out_box = bounding_box.BoundingBox(
         start=out_box.start // [self._config.stride, self._config.stride, 1],  # pyrefly: ignore[bad-argument-type]
-        size=[ret.shape[-1], ret.shape[-2], out_box.size[2]],
+        size=[ret_czyx.shape[-1], ret_czyx.shape[-2], out_box.size[2]],
     )
-    if ret.shape[0] != out_box.size[2]:
-      raise ValueError(f'ret:{ret.shape} vs out:{out_box.size}')
+    if ret_czyx.shape[1] != out_box.size[2]:
+      raise ValueError(f'ret:{ret_czyx.shape} vs out:{out_box.size}')
 
     beam_utils.counter(self.namespace, 'subvolumes-done').inc()
-    return Subvolume(np.transpose(ret, (1, 0, 2, 3)), out_box)
+    return Subvolume(ret_czyx, out_box)
 
   # Because mfc.flow_field does not take into account the standard subvolume
   # processor overlap schemes - the latter knows nothing about the internal
@@ -383,7 +395,7 @@ class ReconcileAndFilterFlows(subvolume_processor.SubvolumeProcessor):
     del input_channels
     return 2 if not self._config.multi_section else 3
 
-  def process(self, subvol: Subvolume) -> SubvolumeOrMany:
+  def process(self, subvol: Subvolume) -> Subvolume:
     box = subvol.bbox
     if self._config.mask_configs:
       mask = self._build_mask(self._config.mask_configs, box)
@@ -393,9 +405,8 @@ class ReconcileAndFilterFlows(subvolume_processor.SubvolumeProcessor):
     # Points in image space at which the base (highest resolution) flow
     # is defined. Pixel values are assumed to correspond to the middle
     # point of the pixel.
-    qy, qx = np.mgrid[: box.size[1], : box.size[0]]
-    qx = qx + box.start[0]
-    qy = qy + box.start[1]
+    qx_1d = np.arange(box.size[0], dtype=np.float64) + box.start[0]
+    qy_1d = np.arange(box.size[1], dtype=np.float64) + box.start[1]
 
     flows = []
     volumes = [self._open_volume(v.path) for v in self._metadata]
@@ -421,12 +432,14 @@ class ReconcileAndFilterFlows(subvolume_processor.SubvolumeProcessor):
         flow = vol[read_box.to_slice4d()]
 
       with beam_utils.timer_counter('reconcile-flows', 'time-clean-%d' % i):
-        flow = flow_utils.clean_flow(
-            flow,
-            self._config.min_peak_ratio,
-            self._config.min_peak_sharpness,
-            self._config.max_magnitude,
-            self._config.max_deviation,
+        flow = np.asarray(
+            flow_utils.clean_flow_jax(
+                flow,
+                self._config.min_peak_ratio,
+                self._config.min_peak_sharpness,
+                self._config.max_magnitude,
+                self._config.max_deviation,
+            )
         )
 
       if i == 0 or scale == 1:
@@ -444,41 +457,47 @@ class ReconcileAndFilterFlows(subvolume_processor.SubvolumeProcessor):
       # Upsample flow to the base resolution.
       hires_flow = np.zeros_like(flows[0])
 
-      oy, ox = np.ogrid[: read_box.size[1], : read_box.size[0]]
-      ox = ox + read_box.start[0]
-      oy = oy + read_box.start[1]
-      ox = (ox / scale).ravel()
-      oy = (oy / scale).ravel()
+      ox = (
+          np.arange(read_box.size[0], dtype=np.float64) + read_box.start[0]
+      ) / scale
+      oy = (
+          np.arange(read_box.size[1], dtype=np.float64) + read_box.start[1]
+      ) / scale
 
       if mag_scale is None:
         mag_scale = scale
 
       with beam_utils.timer_counter('reconcile-flows', 'time-upsample-%d' % i):
-        for z in range(flow.shape[1]):
-          rgi = interpolate.RegularGridInterpolator(
-              (oy, ox), flow[0, z, ...], method='nearest', bounds_error=False
-          )
-          invalid_mask = np.isnan(rgi((qy, qx)))
+        kx_nn, oob_x = _nearest_1d_indices(ox, qx_1d)
+        ky_nn, oob_y = _nearest_1d_indices(oy, qy_1d)
+        oob = oob_y[:, np.newaxis] | oob_x[np.newaxis, :]
+        has_oob = bool(np.any(oob))
 
-          # We want to upsample the spatial components of the flow with
-          # at least linear interpolation. Doing so with RegularGridInterpolator
-          # in the presence of invalid entries (NaN) will cause the invalid
-          # regions to grow beyond what 'nearest' upsampling would generate.
-          # To avoid this, we use a resampling scheme with interpolation and
-          # mask out invalid entries as if the field was resampled in
-          # the 'nearest' interpolation mode.
-          resampled = map_utils.resample_map(
-              flow[:2, z : z + 1, ...], read_box, box, 1 / scale, 1  #
-          )
-          hires_flow[:2, z : z + 1, ...] = resampled / mag_scale
-          hires_flow[0, z, ...][invalid_mask] = np.nan
-          hires_flow[1, z, ...][invalid_mask] = np.nan
+        # We want to upsample the spatial components of the flow with
+        # at least linear interpolation. Doing so with RegularGridInterpolator
+        # in the presence of invalid entries (NaN) will cause the invalid
+        # regions to grow beyond what 'nearest' upsampling would generate.
+        # To avoid this, we use a resampling scheme with interpolation and
+        # mask out invalid entries as if the field was resampled in
+        # the 'nearest' interpolation mode.
+        invalid_mask = np.isnan(flow[0, :, ...][:, ky_nn, :][:, :, kx_nn])
+        if has_oob:
+          invalid_mask |= oob[np.newaxis, ...]
 
-          for c in range(2, self.num_channels()):
-            rgi = interpolate.RegularGridInterpolator(
-                (oy, ox), flow[c, z, ...], method='nearest', bounds_error=False
-            )
-            hires_flow[c, z, ...] = rgi((qy, qx)).astype(np.float32)
+        resampled = map_utils.resample_map(
+            flow[:2, ...], read_box, box, 1 / scale, 1
+        )
+        hires_flow[:2, ...] = resampled / mag_scale
+        hires_flow[0, ...][invalid_mask] = np.nan
+        hires_flow[1, ...][invalid_mask] = np.nan
+
+        for c in range(2, self.num_channels()):
+          vals_c = flow[c, :, ...][:, ky_nn, :][:, :, kx_nn].astype(
+              np.float32, copy=True
+          )
+          if has_oob:
+            vals_c[:, oob] = np.nan
+          hires_flow[c, ...] = vals_c
 
       if mask is not None:
         flow_utils.apply_mask(hires_flow, mask)
@@ -536,6 +555,10 @@ class EstimateMissingFlow(subvolume_processor.SubvolumeProcessor):
       mask_cache_bytes: Number of bytes to use for the in-memory mask cache
       search_radius: Additional radius to extend patch_size by in every
         direction when extracting data for the 'previous' section
+      max_shift: Optional max shift magnitude in pixels along each axis; enables
+        Overlap-Save cross-correlation (ignored when search_radius > 0)
+      use_multi_device: Whether to shard macro-tiles across all local JAX
+        devices when max_shift is set (ignored when search_radius > 0)
     """
 
     patch_size: int
@@ -554,6 +577,8 @@ class EstimateMissingFlow(subvolume_processor.SubvolumeProcessor):
     image_cache_bytes: int
     mask_cache_bytes: int
     search_radius: int
+    max_shift: int | None = None
+    use_multi_device: bool = False
 
   _config: Config
 
@@ -583,13 +608,15 @@ class EstimateMissingFlow(subvolume_processor.SubvolumeProcessor):
           f' stride {config.stride}'
       )
 
-    if config.mask_configs:
+    if config.mask_configs and isinstance(config.mask_configs, str):
       config = dataclasses.replace(
           config, mask_configs=self._get_mask_configs(config.mask_configs)
       )
 
-    if config.selection_mask_configs:
-      config.selection_mask_configs = dataclasses.replace(  # pyrefly: ignore[read-only]
+    if config.selection_mask_configs and isinstance(
+        config.selection_mask_configs, str
+    ):
+      config = dataclasses.replace(
           config,
           selection_mask_configs=self._get_mask_configs(
               config.selection_mask_configs
@@ -623,7 +650,66 @@ class EstimateMissingFlow(subvolume_processor.SubvolumeProcessor):
     del input_channels
     return 3
 
-  def process(self, subvol: Subvolume) -> SubvolumeOrMany:
+  def _estimate_batch_flows(
+      self,
+      mfc: flow_field.JAXMaskedXCorrWithStatsCalculator,
+      img_src: np.ndarray | jax.Array,
+      mask_src: np.ndarray | jax.Array | None,
+      z_pairs: list[tuple[int, int]],
+      pair_sel_masks: list[np.ndarray],
+      curr_slice: tuple[slice, slice],
+      same_xy: bool,
+  ) -> jax.Array:
+    """Computes a `[C, len(z_pairs), sy, sx]` device flow tensor for a batch."""
+    if same_xy:
+      return jnp.asarray(
+          mfc.flow_field_z_stack(
+              img_src,
+              z_pairs,
+              self._config.patch_size,
+              self._config.stride,
+              mask_stack=mask_src,
+              mask_only_for_patch_selection=(
+                  self._config.mask_only_for_patch_selection
+              ),
+              selection_masks=pair_sel_masks,
+              batch_size=self._config.batch_size,
+              return_jax_array=True,
+          )
+      )
+    pair_flows = []
+    for (zp, zc), p_mask in zip(z_pairs, pair_sel_masks):
+      prev_m = None if mask_src is None else mask_src[zp]
+      curr_m = (
+          None
+          if mask_src is None
+          else mask_src[zc, curr_slice[0], curr_slice[1]]
+      )
+      pair_flows.append(
+          jnp.asarray(
+              mfc.flow_field(
+                  img_src[zp],
+                  img_src[zc, curr_slice[0], curr_slice[1]],
+                  self._search_patch_size,
+                  self._config.stride,
+                  prev_m,
+                  curr_m,
+                  mask_only_for_patch_selection=(
+                      self._config.mask_only_for_patch_selection
+                  ),
+                  selection_mask=p_mask,
+                  batch_size=self._config.batch_size,
+                  post_patch_size=self._config.patch_size,
+                  return_jax_array=True,
+              )
+          )
+      )
+    sharding = pair_flows[0].sharding
+    return jnp.stack(
+        [jax.device_put(f, sharding) for f in pair_flows], axis=1
+    )
+
+  def process(self, subvol: Subvolume) -> Subvolume:
     box = subvol.bbox
     input_ndarray = subvol.data
     namespace = 'estimate-missing-flow'
@@ -676,7 +762,10 @@ class EstimateMissingFlow(subvolume_processor.SubvolumeProcessor):
     if self._config.selection_mask_configs:
       sel_mask = self._build_mask(self._config.selection_mask_configs, out_box)
 
-    mfc = flow_field.JAXMaskedXCorrWithStatsCalculator()
+    mfc = flow_field.JAXMaskedXCorrWithStatsCalculator(
+        max_shift=self._config.max_shift,
+        use_multi_device=self._config.use_multi_device,
+    )
     invalid = np.isnan(input_ndarray[0, ...])
 
     patch_size = self._config.patch_size
@@ -728,7 +817,7 @@ class EstimateMissingFlow(subvolume_processor.SubvolumeProcessor):
     full_mask = None
     if self._config.mask_configs:
       full_mask = self._build_mask(self._config.mask_configs, load_box)
-      logging.info('Loaaded mask: %r', full_mask.shape)
+      logging.info('Loaded mask: %r', full_mask.shape)
 
     # The 'curr' image is a subset of the loaded stack, centered within the
     # 'prev' image (which includes the search radius).
@@ -738,107 +827,133 @@ class EstimateMissingFlow(subvolume_processor.SubvolumeProcessor):
         slice(curr_rel_start[0], curr_rel_start[0] + curr_image_box.size[0]),
     )
 
-    for z in range(0, invalid.shape[0]):
-      z0 = box.start[2] + z
-      logging.info('Processing rel_z=%d abs_z=%d', z, z0)
+    max_dev_bytes = 2 * 1024**3
+    if full_image_stack.nbytes <= max_dev_bytes:
+      img_src = jnp.asarray(full_image_stack)
+    else:
+      img_src = full_image_stack
 
+    mask_src = None
+    curr_mask_all = None
+    prev_mask_all = None
+    if full_mask is not None:
+      curr_mask_all = np.all(
+          full_mask[:, curr_slice[0], curr_slice[1]], axis=(1, 2)
+      )
+      prev_mask_all = np.all(full_mask, axis=(1, 2))
+      if full_mask.nbytes <= max_dev_bytes:
+        mask_src = jnp.asarray(full_mask)
+      else:
+        mask_src = full_mask
+
+    same_xy = self._config.search_radius == 0 and curr_slice == (
+        slice(0, load_box.size[1]),
+        slice(0, load_box.size[0]),
+    )
+
+    # Per-section mutable state: (z, curr_z_idx, attempts, mask).
+    active_sections: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    for z in range(invalid.shape[0]):
       if np.all(~invalid[z, ...]):
         beam_utils.counter(namespace, 'sections-already-valid').inc()
         continue
-
       curr_z_idx = (out_box.start[2] + z) - load_box.start[2]
-      assert curr_z_idx >= 0
-      assert curr_z_idx < full_image_stack.shape[0]
-
-      curr_mask = None
-      if self._config.mask_configs:
-        curr_mask = full_mask[curr_z_idx, ...][curr_slice]  # pyrefly: ignore[unsupported-operation]
-        if np.all(curr_mask):
-          beam_utils.counter(namespace, 'sections-masked').inc()
-          continue
-
-        logging.info('Mask built.')
-
-      attempts = np.zeros(ret.shape[2:], dtype=int)
-      mask = ~np.isfinite(ret[0, z, ...])
+      assert 0 <= curr_z_idx < full_image_stack.shape[0]
+      if curr_mask_all is not None and curr_mask_all[curr_z_idx]:
+        beam_utils.counter(namespace, 'sections-masked').inc()
+        continue
+      mask_z = ~np.isfinite(ret[0, z, ...])
       if sel_mask is not None:
-        mask &= sel_mask[z, ...]
+        mask_z &= sel_mask[z, ...]
+      active_sections.append(
+          (z, curr_z_idx, np.zeros(ret.shape[2:], dtype=int), mask_z)
+      )
 
-      curr = full_image_stack[curr_z_idx, ...][curr_slice]
+    for delta_z in search_deltas:
+      next_active = []
+      batch_sections = []
+      z_pairs: list[tuple[int, int]] = []
+      pair_sel_masks: list[np.ndarray] = []
 
-      for delta_z in search_deltas:
+      for sec in active_sections:
+        z, curr_z_idx, attempts_z, mask_z = sec
         prev_z_idx = curr_z_idx - delta_z
         if prev_z_idx < 0 or prev_z_idx >= full_image_stack.shape[0]:
-          break
+          continue
+        if prev_mask_all is not None and prev_mask_all[prev_z_idx]:
+          next_active.append(sec)
+          continue
+        # Limit estimation attempts per voxel (counted when both sides valid).
+        mask_z &= attempts_z <= self._config.max_attempts
+        if not np.any(mask_z):
+          continue
+        next_active.append(sec)
+        batch_sections.append(sec)
+        z_pairs.append((prev_z_idx, curr_z_idx))
+        pair_sel_masks.append(mask_z)
+      active_sections = next_active
 
-        t_start = time.time()
-        logging.info('Trying delta_z=%d', delta_z)
-        prev_mask = None
-        prev = full_image_stack[prev_z_idx, ...]
-        t1 = time.time()
+      if not z_pairs:
+        continue
 
-        if self._config.mask_configs:
-          prev_mask = full_mask[prev_z_idx, ...]  # pyrefly: ignore[unsupported-operation]
-          if np.all(prev_mask):
-            continue
+      t_start = time.time()
+      logging.info(
+          'Trying delta_z=%d across %d active sections (%d points)',
+          delta_z,
+          len(z_pairs),
+          sum(int(np.sum(m)) for m in pair_sel_masks),
+      )
+      flows_dev = self._estimate_batch_flows(
+          mfc,
+          img_src,
+          mask_src,
+          z_pairs,
+          pair_sel_masks,
+          curr_slice,
+          same_xy,
+      )
+      t3 = time.time()
+      valid_dev = jnp.isfinite(flows_dev[0, ...])
+      cleaned_dev = flow_utils.clean_flow_jax(
+          flows_dev,
+          self._config.min_peak_ratio,
+          self._config.min_peak_sharpness,
+          float(self._config.max_magnitude),
+          max_deviation=0.0,
+      )
+      valid_batch, cleaned_batch = jax.device_get((valid_dev, cleaned_dev))
+      t4 = time.time()
 
-        # Limit the number of estimation attempts per voxel. Attempts
-        # are only counted when voxels in both sections are unmasked.
-        mask &= attempts <= self._config.max_attempts
-        if not np.any(mask):
-          break
-
-        logging.info('.. points to evaluate: %d', np.sum(mask))
-        t2 = time.time()
-
-        flow = mfc.flow_field(
-            prev,
-            curr,
-            self._search_patch_size,
-            self._config.stride,
-            prev_mask,
-            curr_mask,
-            mask_only_for_patch_selection=self._config.mask_only_for_patch_selection,
-            selection_mask=mask,
-            batch_size=self._config.batch_size,
-            post_patch_size=self._config.patch_size,
+      sy, sx = cleaned_batch.shape[2:]
+      total_updated = 0
+      for pair_i, (z, _, attempts_z, mask_z) in enumerate(batch_sections):
+        valid_i = valid_batch[pair_i]
+        attempts_z[: valid_i.shape[0], : valid_i.shape[1]][valid_i] += 1
+        to_update = mask_z[:sy, :sx] & np.isfinite(
+            cleaned_batch[0, pair_i, ...]
         )
-
-        t3 = time.time()
-        valid = np.isfinite(flow[0, ...])
-        attempts[: valid.shape[0], : valid.shape[1]][valid] += 1
-
-        flow = flow_utils.clean_flow(
-            flow[:, np.newaxis, ...],  #
-            self._config.min_peak_ratio,
-            self._config.min_peak_sharpness,
-            self._config.max_magnitude,
-            max_deviation=0.0,
-        )
-
-        t4 = time.time()
-        sy, sx = flow.shape[2:]
-        to_update = mask[:sy, :sx] & np.isfinite(flow[0, 0, ...])
-        mask[:sy, :sx][to_update] = False
-        logging.info('.. points to update: %d', np.sum(to_update))
-
-        beam_utils.counter(namespace, f'sections-filled-delta{delta_z}').inc(
-            np.sum(to_update)
-        )
+        mask_z[:sy, :sx][to_update] = False
+        total_updated += int(np.sum(to_update))
+        ret[:2, z, :sy, :sx][:, to_update] = cleaned_batch[:2, pair_i, :][
+            :, to_update
+        ]
         ret[2, z, :sy, :sx][to_update] = delta_z
-        ret[0, z, :sy, :sx][to_update] = flow[0, 0, ...][to_update]
-        ret[1, z, :sy, :sx][to_update] = flow[1, 0, ...][to_update]
-        t5 = time.time()
+      beam_utils.counter(namespace, f'sections-filled-delta{delta_z}').inc(
+          total_updated
+      )
+      t5 = time.time()
+      logging.info(
+          'delta_z=%d timings: flow:%.2f  clean:%.2f  update:%.2f'
+          ' (updated=%d)',
+          delta_z,
+          t3 - t_start,
+          t4 - t3,
+          t5 - t4,
+          total_updated,
+      )
 
-        logging.info(
-            'timings: img:%.2f  mask:%.2f  flow:%.2f  clean:%.2f  update:%.2f',
-            t1 - t_start,
-            t2 - t1,
-            t3 - t2,
-            t4 - t3,
-            t5 - t4,
-        )
-
+    del img_src
+    del mask_src
     del full_image_stack
     del full_mask
     gc.collect()

@@ -56,11 +56,14 @@ class FlowConfigTest(absltest.TestCase):
         flow_config.FlowPipeline,
         subvolume_processor.DefaultConfigType.EM_2D,
     )
-    self.assertEqual(
-        config,
-        _expected_default_em_2d(),
-    )
+    self.assertEqual(config, _expected_default_em_2d())
+    self.assertEqual(config.estimate_flow.config.max_shift, 80)
+    self.assertEqual(config.estimate_flow.config.batch_size, 4096)
+    self.assertIsNotNone(config.estimate_missing_flow)
+    self.assertEqual(config.estimate_missing_flow.max_shift, 80)
+    self.assertEqual(config.estimate_missing_flow.batch_size, 4096)
 
+  def test_default_em_2d_z_stride_updates_overlap(self):
     config = subvolume_processor.default_config(
         flow_config.FlowPipeline,
         subvolume_processor.DefaultConfigType.EM_2D,
@@ -75,18 +78,58 @@ class FlowConfigTest(absltest.TestCase):
     )
     self.assertEqual(
         config,
-        _expected_default_em_2d(
-            {
-                'estimate_flow': {
-                    'config': {'z_stride': 12321},
-                    'processing': {
-                        'overlap': [160, 160, 12321],
-                        'subvolume_size': [1000, 1000, 1],
-                    },
+        _expected_default_em_2d({
+            'estimate_flow': {
+                'config': {'z_stride': 12321},
+                'processing': {
+                    'overlap': [160, 160, 12321],
+                    'subvolume_size': [1000, 1000, 1],
                 },
             },
-        ),
+        }),
     )
+
+  def test_default_em_2d_scales_max_shift_with_patch_and_search_radius(self):
+    scaled_cfg = subvolume_processor.default_config(
+        flow_config.FlowPipeline,
+        subvolume_processor.DefaultConfigType.EM_2D,
+        {
+            'estimate_flow': {'config': {'patch_size': 320}},
+            'estimate_missing_flow': {'patch_size': 160, 'search_radius': 40},
+        },
+    )
+    self.assertEqual(scaled_cfg.estimate_flow.config.max_shift, 160)
+    self.assertEqual(scaled_cfg.estimate_flow.config.batch_size, 4096)
+    self.assertIsNotNone(scaled_cfg.estimate_missing_flow)
+    self.assertEqual(scaled_cfg.estimate_missing_flow.max_shift, 120)
+    self.assertEqual(scaled_cfg.estimate_missing_flow.batch_size, 1024)
+
+  def test_default_em_2d_respects_explicit_max_shift_overrides(self):
+    explicit_pipe = subvolume_processor.default_config(
+        flow_config.FlowPipeline,
+        subvolume_processor.DefaultConfigType.EM_2D,
+        {
+            'estimate_flow': {'config': {'max_shift': None}},
+            'estimate_missing_flow': {'max_shift': 64, 'batch_size': 512},
+        },
+    )
+    self.assertIsNone(explicit_pipe.estimate_flow.config.max_shift)
+    self.assertEqual(explicit_pipe.estimate_flow.config.batch_size, 1024)
+    self.assertIsNotNone(explicit_pipe.estimate_missing_flow)
+    self.assertEqual(explicit_pipe.estimate_missing_flow.max_shift, 64)
+    self.assertEqual(explicit_pipe.estimate_missing_flow.batch_size, 512)
+
+  def test_em_2d_config_helpers_respect_explicit_max_shift(self):
+    explicit_cfg = em_2d.estimate_flow_config(
+        {'patch_size': 320, 'max_shift': 40, 'batch_size': 256}
+    )
+    explicit_none_emf = em_2d.estimate_missing_flow_config(
+        {'patch_size': 160, 'search_radius': 40, 'max_shift': None}
+    )
+    self.assertEqual(explicit_cfg.max_shift, 40)
+    self.assertEqual(explicit_cfg.batch_size, 256)
+    self.assertIsNone(explicit_none_emf.max_shift)
+    self.assertEqual(explicit_none_emf.batch_size, 1024)
 
 
 if __name__ == '__main__':
