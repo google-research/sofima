@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from sofima import mesh
+from sofima import stitch_rigid
 
 
 class MeshTest(absltest.TestCase):
@@ -659,6 +660,163 @@ class MeshTest(absltest.TestCase):
         f3,
         mesh.elastic_mesh_3d(x3, 0.2, (10.0, 10.0, 14.0), True),
         atol=1e-6,
+    )
+
+  def test_stitch_rigid_compute_coarse_offsets(self):
+    rng = np.random.default_rng(123)
+    canvas = rng.integers(20, 235, size=(260, 340), dtype=np.uint8)
+    tile_map = {
+        (0, 0): canvas[0:160, 0:160],
+        (1, 0): canvas[2:162, 80:240],
+        (2, 0): canvas[4:164, 160:320],
+        (0, 1): canvas[78:238, 3:163],
+        (1, 1): canvas[80:240, 83:243],
+        (2, 1): canvas[82:242, 163:323],
+    }
+    mask_map = {k: np.zeros_like(v, dtype=bool) for k, v in tile_map.items()}
+    # Mask a block inside both X and Y overlap strips of (0, 0) and mark all of
+    # (1, 1) masked to exercise custom masking and the all-True mask fallback.
+    mask_map[(0, 0)][-20:, -20:] = True
+    mask_map[(1, 1)][:, :] = True
+
+    cx, cy = stitch_rigid.compute_coarse_offsets(
+        (2, 3),
+        tile_map,
+        overlaps_xy=((75, 85), (75, 85)),
+        min_range=(250, 10, 0),
+        min_overlap=50,
+        filter_size=6,
+        mask_map=mask_map,
+    )
+    for x, y in ((0, 0), (1, 0), (0, 1), (1, 1)):
+      self.assertTrue(np.all(np.isfinite(cx[:, 0, y, x])))
+      np.testing.assert_allclose(cx[0, 0, y, x], -80.0, atol=2.0)
+      np.testing.assert_allclose(cx[1, 0, y, x], 2.0, atol=2.0)
+    for x, y in ((0, 0), (1, 0), (2, 0)):
+      self.assertTrue(np.all(np.isfinite(cy[:, 0, y, x])))
+      np.testing.assert_allclose(cy[0, 0, y, x], 3.0, atol=2.0)
+      np.testing.assert_allclose(cy[1, 0, y, x], -82.0, atol=2.0)
+
+    # Verify JIT cache reuse across different seam counts in the same bucket
+    # (4/3 seams vs 3/2 seams, all in bucket 4).
+    peaks_cache_after_full = (
+        stitch_rigid._batched_coarse_offset_peaks_jit._cache_size()  # pylint: disable=protected-access
+    )
+    dr_cache_after_full = (
+        stitch_rigid._batched_dyn_range_jit._cache_size()  # pylint: disable=protected-access
+    )
+    sub_tiles = {k: v for k, v in tile_map.items() if k != (2, 1)}
+    sub_masks = {k: v for k, v in mask_map.items() if k != (2, 1)}
+    cx_sub, cy_sub = stitch_rigid.compute_coarse_offsets(
+        (2, 3),
+        sub_tiles,
+        overlaps_xy=((75, 85), (75, 85)),
+        min_range=(10, 0),
+        min_overlap=50,
+        filter_size=6,
+        mask_map=sub_masks,
+    )
+    for x, y in ((0, 0), (1, 0), (0, 1)):
+      np.testing.assert_allclose(cx_sub[:, 0, y, x], cx[:, 0, y, x], atol=1e-5)
+    for x, y in ((0, 0), (1, 0)):
+      np.testing.assert_allclose(cy_sub[:, 0, y, x], cy[:, 0, y, x], atol=1e-5)
+    self.assertTrue(np.all(np.isnan(cx_sub[:, 0, 1, 1])))
+    self.assertTrue(np.all(np.isnan(cy_sub[:, 0, 0, 2])))
+    self.assertEqual(
+        stitch_rigid._batched_coarse_offset_peaks_jit._cache_size(),  # pylint: disable=protected-access
+        peaks_cache_after_full,
+    )
+    self.assertEqual(
+        stitch_rigid._batched_dyn_range_jit._cache_size(),  # pylint: disable=protected-access
+        dr_cache_after_full,
+    )
+
+    # Verify non-boolean integer masks (e.g. uint8 0/255) coerce cleanly to bool
+    # and multi-element NumPy arrays for overlaps_xy are accepted.
+    uint8_masks = {
+        k: (v.astype(np.uint8) * 255) for k, v in sub_masks.items()
+    }
+    cx_u8, cy_u8 = stitch_rigid.compute_coarse_offsets(
+        (2, 3),
+        sub_tiles,
+        overlaps_xy=(np.array([75, 85]), np.array([75, 85])),
+        min_range=(10, 0),
+        min_overlap=50,
+        filter_size=6,
+        mask_map=uint8_masks,
+    )
+    np.testing.assert_allclose(cx_u8, cx_sub, atol=1e-5, equal_nan=True)
+    np.testing.assert_allclose(cy_u8, cy_sub, atol=1e-5, equal_nan=True)
+
+    # Verify memory-capped chunking produces identical offsets when forced to
+    # outer seam chunk size 2 and batch size 1.
+    with (
+        mock.patch.object(stitch_rigid, '_max_seam_chunk_size', return_value=2),
+        mock.patch.object(
+            stitch_rigid,
+            '_solve_seam_chunk',
+            wraps=stitch_rigid._solve_seam_chunk,  # pylint: disable=protected-access
+        ) as mock_chunk,
+    ):
+      cx_chunk2, cy_chunk2 = stitch_rigid.compute_coarse_offsets(
+          (2, 3),
+          tile_map,
+          overlaps_xy=((75, 85), (75, 85)),
+          min_range=(250, 10, 0),
+          min_overlap=50,
+          filter_size=6,
+          mask_map=mask_map,
+      )
+    # 4 X-seams -> 2 chunks of 2; 3 Y-seams -> chunks of 2 and 1.
+    self.assertEqual(mock_chunk.call_count, 4)
+    np.testing.assert_allclose(cx_chunk2, cx, atol=1e-5, equal_nan=True)
+    np.testing.assert_allclose(cy_chunk2, cy, atol=1e-5, equal_nan=True)
+
+    with mock.patch.object(stitch_rigid, '_MAX_WORKING_SET_BYTES', 1):
+      cx_cap, cy_cap = stitch_rigid.compute_coarse_offsets(
+          (2, 3),
+          sub_tiles,
+          overlaps_xy=(np.array([75, 85]), np.array([75, 85])),
+          min_range=(10, 0),
+          min_overlap=50,
+          filter_size=6,
+          mask_map=sub_masks,
+      )
+    np.testing.assert_allclose(cx_cap, cx_sub, atol=1e-5, equal_nan=True)
+    np.testing.assert_allclose(cy_cap, cy_sub, atol=1e-5, equal_nan=True)
+
+  def test_stitch_rigid_memory_capped_buckets(self):
+    self.assertEqual(stitch_rigid._max_xcorr_batch(2048, 300), 4)  # pylint: disable=protected-access
+    self.assertEqual(stitch_rigid._max_xcorr_batch(4096, 300), 4)  # pylint: disable=protected-access
+    self.assertEqual(stitch_rigid._max_xcorr_batch(8192, 300), 1)  # pylint: disable=protected-access
+
+    # Outer seam chunk sizing keeps resident device buffers within 1 GiB.
+    self.assertEqual(
+        stitch_rigid._max_seam_chunk_size(2048, (200, 300), 1, False), 104  # pylint: disable=protected-access
+    )
+    self.assertEqual(
+        stitch_rigid._max_seam_chunk_size(4096, (200, 300), 1, False), 52  # pylint: disable=protected-access
+    )
+    self.assertEqual(
+        stitch_rigid._max_seam_chunk_size(8192, (200, 300), 1, False), 26  # pylint: disable=protected-access
+    )
+    self.assertEqual(
+        stitch_rigid._max_seam_chunk_size(8192, (200, 300), 4, False), 16  # pylint: disable=protected-access
+    )
+    self.assertEqual(
+        stitch_rigid._max_seam_chunk_size(8192, (200, 300), 4, True), 13  # pylint: disable=protected-access
+    )
+
+    idx = np.arange(7, dtype=np.int32)
+    chunks_4 = stitch_rigid._bucket_pad_chunks(idx, max_batch=4)  # pylint: disable=protected-access
+    self.assertEqual(
+        [(int(ids.shape[0]), c_len) for ids, c_len in chunks_4],
+        [(4, 4), (4, 3)],
+    )
+    chunks_1 = stitch_rigid._bucket_pad_chunks(idx, max_batch=1)  # pylint: disable=protected-access
+    self.assertEqual(
+        [(int(ids.shape[0]), c_len) for ids, c_len in chunks_1],
+        [(1, 1)] * 7,
     )
 
 if __name__ == '__main__':
