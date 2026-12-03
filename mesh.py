@@ -800,3 +800,167 @@ def relax_mesh(
       e_kin[-1] if e_kin else 0.0,
   )
   return x_final, e_kin, t
+
+
+@functools.partial(jax.jit, static_argnames=['n_spatial', 'scale'])
+def _upsample_mesh_nodes(
+    coarse: jnp.ndarray,
+    target_orig: jnp.ndarray,
+    n_spatial: int,
+    scale: float,
+) -> jnp.ndarray:
+  """Linearly upsamples `coarse` onto `target_orig`, preserving `NaN` masks."""
+  cur = coarse
+  dtype = cur.dtype
+  for ax in range(cur.ndim - n_spatial, cur.ndim):
+    target_len = target_orig.shape[ax]
+    max_idx = cur.shape[ax] - 1
+    coords = jnp.clip(
+        jnp.arange(target_len, dtype=dtype) / scale, 0.0, float(max_idx)
+    )
+    i0 = jnp.floor(coords).astype(jnp.int32)
+    i1 = jnp.minimum(i0 + 1, max_idx)
+    w1_shp = [1] * cur.ndim
+    w1_shp[ax] = target_len
+    w1 = (coords - i0.astype(dtype)).reshape(w1_shp)
+    v0 = jnp.take(cur, i0, axis=ax)
+    v1 = jnp.take(cur, i1, axis=ax)
+    v0_fin = jnp.isfinite(v0)
+    v1_fin = jnp.isfinite(v1)
+    # Keep exact coarse nodes (w1 == 0) intact so a masked NaN node does not
+    # pick up its finite neighbor before subsequent spatial axis passes.
+    cur = jnp.where(
+        w1 == 0.0,
+        v0,
+        jnp.where(
+            v0_fin & v1_fin,
+            v0 * (1.0 - w1) + v1 * w1,
+            jnp.where(v0_fin, v0, v1),
+        ),
+    )
+  return jnp.where(
+      jnp.isnan(target_orig),
+      jnp.nan,
+      jnp.where(jnp.isfinite(cur), cur, target_orig),
+  )
+
+
+def relax_mesh_multiscale(
+    x: jax.Array | np.ndarray,
+    prev: jax.Array | np.ndarray | None,
+    config: IntegrationConfig,
+    scales: Sequence[int] = (4, 2, 1),
+    coarse_max_iters: int | None = None,
+    mesh_force=inplane_force,
+) -> tuple[jnp.ndarray, list[float], int]:
+  """Relaxes a spring mesh using coarse-to-fine multigrid warm-starting.
+
+  Args:
+    x: [N, z, y, x] initial mesh node positions (`NaN` entries are preserved as
+      masked nodes across scales)
+    prev: optional [N, z, y, x] target node positions for 0-length inter-section
+      springs
+    config: fine-grid integration parameters
+    scales: strictly decreasing sequence of positive integer spatial
+      subsampling factors ending in 1 (for 2D `inplane_force`, applied to YX;
+      for 3D, applied to ZYX)
+    coarse_max_iters: optional iteration cap for coarse levels (`s > 1`);
+      defaults to `config.max_iters` for the coarsest level and
+      `min(config.max_iters, max(config.num_iters, config.max_iters // 4))`
+      for intermediate levels; passing 0 skips all coarse levels
+    mesh_force: internal spring force function (`inplane_force` or
+      `elastic_mesh_3d`)
+
+  Returns:
+    tuple of (relaxed fine mesh, cumulative kinetic energy history, total steps)
+  """
+  if (
+      not scales
+      or any(isinstance(s, bool) or not isinstance(s, int) for s in scales)
+      or scales[-1] != 1
+      or any(a <= b for a, b in zip(scales, scales[1:]))
+  ):
+    raise ValueError(
+        'scales must be a strictly decreasing sequence of positive integers '
+        f'ending in 1, got {scales!r}.'
+    )
+  if coarse_max_iters is not None and coarse_max_iters < 0:
+    raise ValueError(
+        f'coarse_max_iters must be non-negative, got {coarse_max_iters!r}.'
+    )
+
+  if config.max_iters <= 0:
+    return relax_mesh(x, prev, config, mesh_force=mesh_force)
+
+  dtype = jnp.result_type(x, jnp.float32)
+  x_arr = jnp.asarray(x, dtype=dtype)
+  prev_arr = None if prev is None else jnp.asarray(prev, dtype=dtype)
+  n_spatial = len(config.stride)
+  fine_spatial = x_arr.shape[-n_spatial:]
+
+  cur_x: jnp.ndarray | None = None
+  prev_scale: int | None = None
+  cap_ramped = False
+  all_e_kin: list[float] = []
+  total_steps = 0
+
+  for s in scales:
+    if s > 1 and (
+        coarse_max_iters == 0 or any(n < 2 * s for n in fine_spatial)
+    ):
+      continue
+
+    lvl_cap = config.final_cap if cap_ramped else config.start_cap
+    if s == 1:
+      lvl_prev = prev_arr
+      lvl_x_orig = x_arr
+      lvl_cfg = (
+          dataclasses.replace(config, start_cap=lvl_cap)
+          if lvl_cap != config.start_cap
+          else config
+      )
+    else:
+      slc = (...,) + (slice(None, None, s),) * n_spatial
+      lvl_prev = None if prev_arr is None else prev_arr[slc]
+      lvl_x_orig = x_arr[slc]
+      has_valid = jnp.any(jnp.isfinite(lvl_x_orig))
+      if lvl_prev is not None and config.k0 != 0.0:
+        has_valid = has_valid & jnp.any(jnp.isfinite(lvl_prev))
+      if not bool(has_valid):
+        continue
+      scaled_stride = tuple(float(st) * s for st in config.stride)
+      if coarse_max_iters is not None:
+        c_max = coarse_max_iters
+      elif cur_x is None:
+        c_max = config.max_iters
+      else:
+        c_max = min(
+            config.max_iters, max(config.num_iters, config.max_iters // 4)
+        )
+      lvl_cfg = dataclasses.replace(
+          config,
+          stride=scaled_stride,  # pyrefly: ignore[bad-argument-type]
+          max_iters=c_max,
+          stop_v_max=config.stop_v_max * s,
+          start_cap=lvl_cap,
+      )
+
+    if cur_x is None:
+      lvl_x = lvl_x_orig
+    else:
+      assert prev_scale is not None
+      lvl_x = _upsample_mesh_nodes(
+          cur_x, lvl_x_orig, n_spatial, prev_scale / s
+      )
+
+    cur_x, e_kin, steps = relax_mesh(
+        lvl_x, lvl_prev, lvl_cfg, mesh_force=mesh_force
+    )
+    if steps < lvl_cfg.max_iters:
+      cap_ramped = True
+    prev_scale = s
+    all_e_kin.extend(e_kin)
+    total_steps += steps
+
+  assert cur_x is not None
+  return cur_x, all_e_kin, total_steps

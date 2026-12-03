@@ -15,6 +15,9 @@
 
 """Tests for mesh."""
 
+import dataclasses
+from unittest import mock
+
 from absl.testing import absltest
 import jax
 import jax.numpy as jnp
@@ -253,6 +256,192 @@ class MeshTest(absltest.TestCase):
     )
     x_sb, _, _ = mesh.relax_mesh(x, prev, cfg_stepback)
     np.testing.assert_allclose(x_sb, x_single, atol=0.05)
+
+  def test_relax_mesh_multiscale(self):
+    yy, xx = np.mgrid[:48, :48]
+    prev = np.zeros((2, 1, 48, 48), dtype=np.float32)
+    prev[0, 0] = 6.0 * np.sin(yy / 15.0) * np.cos(xx / 15.0)
+    prev[1, 0] = -4.0 * np.cos(yy / 15.0)
+    prev[:, 0, :4, :4] = np.nan
+
+    cfg = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(20.0, 20.0),
+        num_iters=50,
+        max_iters=5000,
+        stop_v_max=5e-4,
+        fire=True,
+        prefer_orig_order=True,
+    )
+    x0 = np.zeros_like(prev)
+    ref_x, _, _ = mesh.relax_mesh(x0, prev, cfg)
+    # Default coarse_max_iters=None exercises coarsest & intermediate budgets.
+    ms_x, _, _ = mesh.relax_mesh_multiscale(x0, prev, cfg, scales=(4, 2, 1))
+    np.testing.assert_allclose(ms_x, ref_x, atol=2e-2)
+
+    # Non-divisible scale transitions (3 -> 2 -> 1) use float upsampling ratios.
+    ms_nondiv, _, _ = mesh.relax_mesh_multiscale(
+        x0, prev, cfg, scales=(3, 2, 1), coarse_max_iters=200
+    )
+    np.testing.assert_allclose(ms_nondiv, ref_x, atol=2e-2)
+
+    # Invalid scale schedules are rejected.
+    for bad_scales in (
+        (),
+        (4, 2),
+        (2, 2, 1),
+        (2, 4, 1),
+        (0, 1),
+        (-2, 1),
+        (2.5, 1),
+        (True,),
+    ):
+      with self.assertRaises(ValueError):
+        mesh.relax_mesh_multiscale(x0, prev, cfg, scales=bad_scales)
+
+    # NaN-masked x inputs preserve the exact NaN mask without bleeding NaNs.
+    x0_masked = x0.copy()
+    x0_masked[:, 0, :6, :6] = np.nan
+    ref_masked, _, _ = mesh.relax_mesh(x0_masked, prev, cfg)
+    ms_masked, _, _ = mesh.relax_mesh_multiscale(
+        x0_masked, prev, cfg, scales=(4, 2, 1), coarse_max_iters=200
+    )
+    np.testing.assert_array_equal(np.isnan(ms_masked), np.isnan(x0_masked))
+    np.testing.assert_allclose(
+        ms_masked, ref_masked, atol=2e-2, equal_nan=True
+    )
+
+    # 3D elastic_mesh_3d multiscale relaxation matches single-scale relax_mesh.
+    zz, yy3, xx3 = np.mgrid[:8, :8, :8]
+    prev3 = np.stack(
+        [
+            2.0 * np.sin(yy3 / 3.0),
+            -1.5 * np.cos(xx3 / 3.0),
+            1.0 * np.sin(zz / 3.0),
+        ],
+        axis=0,
+    ).astype(np.float32)
+    x0_3d = np.zeros_like(prev3)
+    cfg3 = dataclasses.replace(
+        cfg, stride=(20.0, 20.0, 20.0), stop_v_max=1e-3, max_iters=2000
+    )
+    ref_3d, _, _ = mesh.relax_mesh(
+        x0_3d, prev3, cfg3, mesh_force=mesh.elastic_mesh_3d
+    )
+    ms_3d, _, _ = mesh.relax_mesh_multiscale(
+        x0_3d, prev3, cfg3, scales=(2, 1), mesh_force=mesh.elastic_mesh_3d
+    )
+    np.testing.assert_allclose(ms_3d, ref_3d, atol=2e-2)
+
+  def test_relax_mesh_multiscale_edge_cases_and_adaptive_cap(self):
+    yy, xx = np.mgrid[:32, :32]
+    prev = np.zeros((2, 1, 32, 32), dtype=np.float32)
+    prev[0, 0] = 6.0 * np.sin(yy / 10.0) * np.cos(xx / 10.0)
+    prev[1, 0] = -4.0 * np.cos(yy / 10.0)
+    x0 = np.zeros_like(prev)
+    x0[:, 0, 1, 1] = 10.0  # Off-coarse fine displacement.
+
+    cfg = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(20.0, 20.0),
+        num_iters=50,
+        max_iters=0,
+        stop_v_max=5e-4,
+        fire=True,
+    )
+    # max_iters <= 0 is a strict no-op matching relax_mesh.
+    for max_iters in (0, -10):
+      zero_cfg = dataclasses.replace(cfg, max_iters=max_iters)
+      out_x, e_kin, steps = mesh.relax_mesh_multiscale(
+          x0, prev, zero_cfg, scales=(4, 2, 1)
+      )
+      self.assertEqual(steps, 0)
+      self.assertEqual(e_kin, [])
+      np.testing.assert_array_equal(out_x, x0)
+
+    # Negative coarse_max_iters is rejected.
+    with self.assertRaises(ValueError):
+      mesh.relax_mesh_multiscale(
+          x0, prev, dataclasses.replace(cfg, max_iters=100), coarse_max_iters=-1
+      )
+
+    # coarse_max_iters == 0 skips coarse levels and preserves fine initial x.
+    fine_cfg = dataclasses.replace(cfg, max_iters=50)
+    ref_x, ref_e, ref_steps = mesh.relax_mesh(x0, prev, fine_cfg)
+    ms_x, ms_e, ms_steps = mesh.relax_mesh_multiscale(
+        x0, prev, fine_cfg, scales=(4, 2, 1), coarse_max_iters=0
+    )
+    self.assertEqual(ms_steps, ref_steps)
+    self.assertEqual(ms_e, ref_e)
+    np.testing.assert_array_equal(ms_x, ref_x)
+
+    # Adaptive force cap stays at start_cap until a coarse level converges.
+    cap_cfg = dataclasses.replace(
+        cfg,
+        num_iters=25,
+        max_iters=4000,
+        stop_v_max=1e-3,
+        start_cap=0.01,
+        final_cap=10.0,
+        cap_scale=2.0,
+    )
+    seen_start_caps: list[float] = []
+    orig_relax = mesh.relax_mesh
+
+    def _record_relax(*args, **kwargs):
+      seen_start_caps.append(args[2].start_cap)
+      return orig_relax(*args, **kwargs)
+
+    # Tiny coarse_max_iters=25 prevents coarse convergence -> keep start_cap.
+    with mock.patch.object(mesh, 'relax_mesh', side_effect=_record_relax):
+      mesh.relax_mesh_multiscale(
+          x0, prev, cap_cfg, scales=(4, 2, 1), coarse_max_iters=25
+      )
+    self.assertEqual(seen_start_caps, [0.01, 0.01, 0.01])
+
+    # Sufficient coarse budget lets s=4 converge -> finer levels use final_cap.
+    seen_start_caps.clear()
+    with mock.patch.object(mesh, 'relax_mesh', side_effect=_record_relax):
+      mesh.relax_mesh_multiscale(
+          x0, prev, cap_cfg, scales=(4, 2, 1), coarse_max_iters=4000
+      )
+    self.assertEqual(seen_start_caps[0], 0.01)
+    self.assertEqual(seen_start_caps[1:], [10.0, 10.0])
+
+    # All-NaN coarse subgrid (sparse anchors between ::4 points) is skipped
+    # without prematurely ramping start_cap to final_cap.
+    sparse_prev = np.full_like(prev, np.nan)
+    sparse_prev[:, 0, 1:4, 1:4] = 5.0
+    seen_start_caps.clear()
+    with mock.patch.object(mesh, 'relax_mesh', side_effect=_record_relax):
+      mesh.relax_mesh_multiscale(
+          x0, sparse_prev, cap_cfg, scales=(4, 2, 1), coarse_max_iters=4000
+      )
+    # s=4 has no finite prev anchors -> skipped; s=2 hits (2, 2) at start_cap.
+    self.assertEqual(seen_start_caps, [0.01, 10.0])
+
+    # prev=None (free relaxation) is supported consistently with relax_mesh.
+    # A curl-free (zero-torque) displacement relaxes uniquely to zero.
+    free_cfg = dataclasses.replace(
+        cfg,
+        k0=0.0,
+        max_iters=4000,
+        stop_v_max=1e-4,
+        remove_drift=True,
+    )
+    x0_free = np.zeros_like(prev)
+    x0_free[0, 0] = 3.0 * np.sin(xx / 10.0)
+    x0_free[1, 0] = -3.0 * np.sin(yy / 10.0)
+    ms_free, _, _ = mesh.relax_mesh_multiscale(
+        x0_free, None, free_cfg, scales=(4, 2, 1)
+    )
+    np.testing.assert_allclose(ms_free, 0.0, atol=2e-2)
 
   def test_relax_mesh_fused_matches_stepwise_verlet(self):
     rng = np.random.default_rng(7)
