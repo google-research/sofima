@@ -16,6 +16,8 @@
 """Tests for mesh."""
 
 from absl.testing import absltest
+import jax
+import jax.numpy as jnp
 import numpy as np
 from sofima import mesh
 
@@ -178,6 +180,297 @@ class MeshTest(absltest.TestCase):
         float(np.mean(rel_np[1, 0, interior])), 0.0, places=4
     )
 
+  def test_prefer_orig_order_equilibrium_and_fold_sign(self):
+    x2 = np.zeros((2, 1, 10, 10), dtype=np.float32)
+    f2 = np.asarray(
+        mesh.inplane_force(
+            x2, k=1.0, stride=(40.0, 40.0), prefer_orig_order=True
+        )
+    )
+    np.testing.assert_array_equal(x2, f2)
+
+    x3 = np.zeros((3, 8, 8, 8), dtype=np.float32)
+    f3 = np.asarray(
+        mesh.elastic_mesh_3d(x3, k=1.0, stride=40.0, prefer_orig_order=True)
+    )
+    np.testing.assert_array_equal(x3, f3)
+
+    # Flip two adjacent horizontal nodes past each other (dx0 < 0).
+    x_flip = np.zeros((2, 1, 6, 6), dtype=np.float32)
+    x_flip[0, 0, 3, 2] = 60.0
+    f_flip = np.asarray(
+        mesh.inplane_force(
+            x_flip, k=0.1, stride=(40.0, 40.0), prefer_orig_order=True
+        )
+    )
+    # Restoring force must strongly push node (3, 2) left (negative x).
+    self.assertLess(float(f_flip[0, 0, 3, 2]), -5.0)
+
+  def test_chunked_fire_n_pos_persistence_and_stepback(self):
+    x = np.zeros((2, 1, 24, 24), dtype=np.float32)
+    prev = np.zeros_like(x)
+    prev[0, 0, 8:16, 8:16] = 4.0
+
+    # With num_iters=2 < n_min=5, resetting n_pos at chunk boundaries previously
+    # prevented dt from ever growing; persisting fire_n_pos matches unchunked.
+    cfg_chunked = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.1,
+        k=0.1,
+        stride=(10.0, 10.0),
+        num_iters=2,
+        max_iters=200,
+        stop_v_max=1e-6,
+        fire=True,
+    )
+    cfg_single = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.1,
+        k=0.1,
+        stride=(10.0, 10.0),
+        num_iters=200,
+        max_iters=200,
+        stop_v_max=1e-6,
+        fire=True,
+    )
+    x_chunked, _, _ = mesh.relax_mesh(x, prev, cfg_chunked)
+    x_single, _, _ = mesh.relax_mesh(x, prev, cfg_single)
+    np.testing.assert_allclose(x_chunked, x_single, atol=1e-5)
+
+    cfg_stepback = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.1,
+        k=0.1,
+        stride=(10.0, 10.0),
+        num_iters=100,
+        max_iters=4000,
+        stop_v_max=0.001,
+        fire=True,
+        fire_stepback=True,
+    )
+    x_sb, _, _ = mesh.relax_mesh(x, prev, cfg_stepback)
+    np.testing.assert_allclose(x_sb, x_single, atol=0.05)
+
+  def test_relax_mesh_fused_matches_stepwise_verlet(self):
+    rng = np.random.default_rng(7)
+    x0 = rng.normal(0.0, 2.0, size=(2, 1, 16, 16)).astype(np.float32)
+    prev0 = rng.normal(0.0, 0.5, size=(2, 1, 16, 16)).astype(np.float32)
+    config = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(10, 10),
+        num_iters=25,
+        max_iters=200,
+        stop_v_max=1e-3,
+        dt_max=0.1,
+        start_cap=0.05,
+        final_cap=1.0,
+        fire=True,
+    )
+
+    # Reference block-by-block loop matching host stepwise velocity_verlet.
+    def _ref_relax(x_init, prev_init, cfg):
+      x = jnp.asarray(x_init)
+      prev = jnp.asarray(prev_init)
+      v = jnp.zeros_like(x)
+      t = 0
+      e_kin = []
+      dt = cfg.dt
+      alpha = cfg.alpha
+      n_pos = 0
+      cap = cfg.start_cap
+      while t < cfg.max_iters:
+        state = mesh.velocity_verlet(
+            x,
+            v,
+            prev,
+            cfg,
+            force_cap=cap,
+            fire_dt=dt,
+            fire_alpha=alpha,
+            fire_n_pos=n_pos,
+        )
+        t += cfg.num_iters
+        x, v, _ = state[:3]
+        v_mag = jnp.linalg.norm(v, axis=0)
+        e_kin.append(float(jnp.sum(v_mag**2)))
+        if cfg.fire:
+          dt, alpha, n_pos, cap = state[-4:]
+        uphill_reset = cfg.fire and int(n_pos) == 0
+        if jnp.max(v_mag) < cfg.stop_v_max and not uphill_reset:
+          if cap >= cfg.final_cap:
+            break
+          cap = min(cap * cfg.cap_scale, cfg.final_cap)
+      return np.asarray(x), e_kin, t
+
+    got_x, got_e, got_iters = mesh.relax_mesh(x0, prev0, config)
+    ref_x, ref_e, ref_iters = _ref_relax(x0, prev0, config)
+    self.assertEqual(got_iters, ref_iters)
+    np.testing.assert_allclose(got_e, ref_e, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(got_x, ref_x, rtol=1e-5, atol=1e-5)
+
+    cfg_damped = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.5,
+        k0=0.05,
+        k=0.1,
+        stride=(10, 10),
+        num_iters=20,
+        max_iters=120,
+        stop_v_max=1e-2,
+        fire=False,
+    )
+    got_xd, got_ed, got_id = mesh.relax_mesh(x0, prev0, cfg_damped)
+    ref_xd, ref_ed, ref_id = _ref_relax(x0, prev0, cfg_damped)
+    self.assertEqual(got_id, ref_id)
+    np.testing.assert_allclose(got_ed, ref_ed, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(got_xd, ref_xd, rtol=1e-5, atol=1e-5)
+
+  def test_relax_mesh_pytree_prev_fn_cache_reuse(self):
+    x0 = np.zeros((2, 1, 16, 16), dtype=np.float32)
+    cfg = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(10, 10),
+        num_iters=20,
+        max_iters=60,
+        stop_v_max=1e-3,
+    )
+    target_1 = jnp.ones_like(x0) * 0.5
+    target_2 = jnp.ones_like(x0) * 1.25
+
+    def _shift_prev(x_cur, *, target):
+      return x_cur * 0.0 + target
+
+    rel_1, _, _ = mesh.relax_mesh(
+        x0,
+        None,
+        cfg,
+        prev_fn=jax.tree_util.Partial(_shift_prev, target=target_1),
+    )
+    cache_after_first = mesh._relax_mesh_jit._cache_size()  # pylint: disable=protected-access
+    rel_2, _, _ = mesh.relax_mesh(
+        x0,
+        None,
+        cfg,
+        prev_fn=jax.tree_util.Partial(_shift_prev, target=target_2),
+    )
+    self.assertTrue(np.all(np.isfinite(rel_1)))
+    self.assertTrue(np.all(np.isfinite(rel_2)))
+    self.assertEqual(
+        mesh._relax_mesh_jit._cache_size(),  # pylint: disable=protected-access
+        cache_after_first,
+    )
+
+    # Plain (non-PyTree) callables remain supported via 0-leaf Partial wrapping.
+    rel_plain, _, _ = mesh.relax_mesh(
+        x0, None, cfg, prev_fn=lambda x_cur: x_cur * 0.0 + target_1
+    )
+    np.testing.assert_allclose(rel_plain, rel_1, atol=1e-6)
+
+    @jax.tree_util.register_pytree_node_class
+    class _ShiftPrevCallable:
+
+      def __init__(self, target):
+        self.target = target
+
+      def __call__(self, x_cur):
+        return x_cur * 0.0 + self.target
+
+      def tree_flatten(self):
+        return ((self.target,), None)
+
+      @classmethod
+      def tree_unflatten(cls, aux_data, children):
+        del aux_data
+        return cls(*children)
+
+    rel_pt_1, _, _ = mesh.relax_mesh(
+        x0, None, cfg, prev_fn=_ShiftPrevCallable(target_1)
+    )
+    cache_after_pt_1 = mesh._relax_mesh_jit._cache_size()  # pylint: disable=protected-access
+    rel_pt_2, _, _ = mesh.relax_mesh(
+        x0, None, cfg, prev_fn=_ShiftPrevCallable(target_2)
+    )
+    np.testing.assert_allclose(rel_pt_1, rel_1, atol=1e-6)
+    np.testing.assert_allclose(rel_pt_2, rel_2, atol=1e-6)
+    self.assertEqual(
+        mesh._relax_mesh_jit._cache_size(),  # pylint: disable=protected-access
+        cache_after_pt_1,
+    )
+
+  def test_fire_uphill_reset_does_not_stop_prematurely_large_dt(self):
+    # With dt > 1, a step can overshoot (power < 0, v reset to 0, n_pos == 0)
+    # while a_max < stop_v_max even though dt_next * a_max >> stop_v_max.
+    x0 = np.full((2, 1, 4, 4), 0.1, dtype=np.float32)
+    prev = np.zeros_like(x0)
+    cfg = mesh.IntegrationConfig(
+        dt=10.0,
+        gamma=0.0,
+        k0=0.025,
+        k=0.0,
+        stride=(10.0, 10.0),
+        num_iters=1,
+        max_iters=50,
+        stop_v_max=0.001,
+        fire=True,
+    )
+    x_rel, _, steps = mesh.relax_mesh(x0, prev, cfg)
+    self.assertGreater(steps, 1)
+    self.assertLess(float(np.max(np.abs(np.asarray(x_rel)))), 0.01)
+
+  def test_relax_mesh_invalid_num_iters(self):
+    x0 = np.zeros((2, 1, 4, 4), dtype=np.float32)
+    prev = np.zeros_like(x0)
+    for num_iters in (0, -5, -20):
+      cfg = mesh.IntegrationConfig(
+          dt=0.01,
+          gamma=0.0,
+          k0=0.05,
+          k=0.1,
+          stride=(10, 10),
+          num_iters=num_iters,
+          max_iters=10,
+          stop_v_max=1e-3,
+      )
+      with self.assertRaisesRegex(ValueError, 'num_iters must be positive'):
+        mesh.relax_mesh(x0, prev, cfg)
+
+  def test_traced_spring_constant_k(self):
+    rng = np.random.default_rng(13)
+    x2 = jnp.asarray(rng.normal(0.0, 1.0, size=(2, 1, 6, 6)), dtype=jnp.float32)
+    f2_jit = jax.jit(
+        mesh.inplane_force, static_argnames=('stride', 'prefer_orig_order')
+    )
+    f2 = f2_jit(x2, jnp.asarray(0.2, dtype=jnp.float32), (10.0, 10.0), True)
+    np.testing.assert_allclose(
+        f2, mesh.inplane_force(x2, 0.2, (10.0, 10.0), True), atol=1e-6
+    )
+
+    x3 = jnp.asarray(rng.normal(0.0, 1.0, size=(3, 4, 4, 4)), dtype=jnp.float32)
+    f3_jit = jax.jit(
+        mesh.elastic_mesh_3d,
+        static_argnames=('stride', 'prefer_orig_order', 'links'),
+    )
+    f3 = f3_jit(
+        x3,
+        jnp.asarray(0.2, dtype=jnp.float32),
+        (10.0, 10.0, 14.0),
+        True,
+        mesh.MESH_LINK_DIRECTIONS,
+    )
+    np.testing.assert_allclose(
+        f3,
+        mesh.elastic_mesh_3d(x3, 0.2, (10.0, 10.0, 14.0), True),
+        atol=1e-6,
+    )
 
 if __name__ == '__main__':
   absltest.main()
