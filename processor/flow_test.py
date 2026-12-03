@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 from unittest import mock
 
 from absl.testing import absltest
@@ -816,6 +817,135 @@ class EstimateMissingFlowTest(parameterized.TestCase):
     self.assertTrue(np.isnan(out.data[0, 0, 0, 0]))
     self.assertTrue(np.isnan(out.data[0, 0, 1, 0]))
     self.assertTrue(np.isnan(out.data[0, 0, 1, 1]))
+
+  def test_skip_image_load_when_valid_or_masked_and_trim_z(self):
+    class CountingVolume(MockVolume):
+
+      def __init__(self, data):
+        super().__init__(data)
+        self.read_slices = []
+
+      @property
+      def asarray(self):
+        return self
+
+      def __getitem__(self, key):
+        self.read_slices.append(key)
+        return super().__getitem__(key)
+
+    class TrackingEstimateMissingFlow(TestEstimateMissingFlow):
+
+      def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mask_boxes = []
+
+      def _build_mask(self, mask_configs, box):
+        if mask_configs == self._config.mask_configs:
+          self.mask_boxes.append(box)
+        return super()._build_mask(mask_configs, box)
+
+    rng = np.random.default_rng(123)
+    vol_data = rng.uniform(0.1, 0.9, size=(1, 16, 128, 128)).astype(np.float32)
+    dx, dy = 2, -3
+    base = rng.uniform(0.1, 0.9, size=(160, 160)).astype(np.float32)
+    vol_data[0, 7] = base[16:144, 16:144]
+    vol_data[0, 8] = base[16:144, 16:144]
+    vol_data[0, 10] = base[16 - dy : 144 - dy, 16 - dx : 144 - dx]
+
+    cfg = flow.EstimateMissingFlow.Config(
+        patch_size=16,
+        stride=16,
+        delta_z=1,
+        max_delta_z=3,
+        max_attempts=2,
+        mask_configs="dummy_mask",
+        mask_only_for_patch_selection=False,
+        selection_mask_configs=None,
+        min_peak_sharpness=0.0,
+        min_peak_ratio=0.0,
+        max_magnitude=0,
+        batch_size=16,
+        image_volinfo="dummy_path",
+        image_cache_bytes=0,
+        mask_cache_bytes=0,
+        search_radius=0,
+    )
+    box = bounding_box.BoundingBox((2, 2, 4), (2, 2, 10))
+    mask_none = np.zeros(vol_data.shape[1:], dtype=bool)
+
+    # 1. All-valid input: zero image and mask reads.
+    cvol = CountingVolume(vol_data)
+    proc = TrackingEstimateMissingFlow(cfg, cvol, mask_data=mask_none)
+    valid_in = np.ones((2, 10, 2, 2), dtype=np.float32)
+    out_valid = proc.process(subvolume.Subvolume(valid_in, box))
+    self.assertEmpty(cvol.read_slices)
+    self.assertEmpty(proc.mask_boxes)
+    np.testing.assert_array_equal(out_valid.data[:2], valid_in)
+
+    # 2. Exterior masked subvolume (all NaN, mask=True): zero image reads.
+    cvol = CountingVolume(vol_data)
+    mask_all = np.ones(vol_data.shape[1:], dtype=bool)
+    proc_ext = TrackingEstimateMissingFlow(cfg, cvol, mask_data=mask_all)
+    nan_in = np.full((2, 10, 2, 2), np.nan, dtype=np.float32)
+    out_ext = proc_ext.process(subvolume.Subvolume(nan_in, box))
+    self.assertEmpty(cvol.read_slices)
+    self.assertTrue(np.all(np.isnan(out_ext.data[:2])))
+
+    # 3. Single unmasked invalid section at abs z=10 (rel z=6), with abs z=4
+    # (rel z=0) masked: mask load is pre-trimmed to [1, 11) (excluding valid
+    # sections 11..13) and image load is trimmed to [7, 11) (z=10 and
+    # delta_z=2,3 -> z=8,7) instead of [1, 14).
+    cvol = CountingVolume(vol_data)
+    mixed_in = np.zeros((2, 10, 2, 2), dtype=np.float32)
+    mixed_in[:, 0, :, :] = np.nan  # abs z=4, masked out below
+    mixed_in[:, 6, :, :] = np.nan  # abs z=10, unmasked
+    mask_partial = np.zeros(vol_data.shape[1:], dtype=bool)
+    mask_partial[4] = True  # mask abs z=4 completely
+    proc_trim = TrackingEstimateMissingFlow(cfg, cvol, mask_data=mask_partial)
+    out_trim = proc_trim.process(subvolume.Subvolume(mixed_in, box))
+    self.assertLen(proc_trim.mask_boxes, 1)
+    self.assertEqual(
+        (proc_trim.mask_boxes[0].start[2], proc_trim.mask_boxes[0].end[2]),
+        (1, 11),
+    )
+    self.assertLen(cvol.read_slices, 1)
+    z_slice = cvol.read_slices[0][1]
+    self.assertEqual((z_slice.start, z_slice.stop), (7, 11))
+    self.assertTrue(np.all(np.isnan(out_trim.data[:2, 0])))
+    np.testing.assert_allclose(out_trim.data[0, 6], -dx, atol=0.5)
+    np.testing.assert_allclose(out_trim.data[1, 6], -dy, atol=0.5)
+    np.testing.assert_allclose(out_trim.data[2, 6], 2.0)
+
+    # 4. selection_mask_configs excluding all NaNs: zero image and mask reads.
+    cvol = CountingVolume(vol_data)
+    sel_cfg = dataclasses.replace(cfg, selection_mask_configs="dummy_sel")
+    sel_mask_data = np.zeros((16, 4, 4), dtype=bool)
+    sel_mask_data[5, :, :] = True  # only valid abs z=5 is selected
+    proc_sel = TrackingEstimateMissingFlow(
+        sel_cfg, cvol, mask_data=mask_none, selection_mask_data=sel_mask_data
+    )
+    out_sel = proc_sel.process(subvolume.Subvolume(mixed_in, box))
+    self.assertEmpty(cvol.read_slices)
+    self.assertEmpty(proc_sel.mask_boxes)
+    np.testing.assert_array_equal(out_sel.data[:2], mixed_in)
+
+    # 5. Overlap-Save (max_shift=8) with z_trim_start > 0 and masked delta_z=2
+    # lookback (abs z=8 masked): prev_mask_all slicing skips delta_z=2 and
+    # falls through to delta_z=3 (abs z=7).
+    cvol = CountingVolume(vol_data)
+    mask_skip_d2 = mask_partial.copy()
+    mask_skip_d2[8] = True  # mask abs z=8 so delta_z=2 is skipped
+    os_cfg = dataclasses.replace(cfg, max_shift=8)
+    proc_os = TrackingEstimateMissingFlow(
+        os_cfg, cvol, mask_data=mask_skip_d2
+    )
+    out_os = proc_os.process(subvolume.Subvolume(mixed_in, box))
+    self.assertLen(cvol.read_slices, 1)
+    z_slice_os = cvol.read_slices[0][1]
+    self.assertEqual((z_slice_os.start, z_slice_os.stop), (7, 11))
+    np.testing.assert_allclose(out_os.data[0, 6], -dx, atol=0.5)
+    np.testing.assert_allclose(out_os.data[1, 6], -dy, atol=0.5)
+    np.testing.assert_allclose(out_os.data[2, 6], 3.0)
 
 
 class ReconcileAndFilterFlowsTest(absltest.TestCase):
