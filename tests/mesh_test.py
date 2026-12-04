@@ -17,12 +17,14 @@
 
 import dataclasses
 from unittest import mock
+import weakref
 
 from absl.testing import absltest
 import jax
 import jax.numpy as jnp
 import numpy as np
 from sofima import mesh
+from sofima import stitch_elastic
 from sofima import stitch_rigid
 
 
@@ -818,6 +820,214 @@ class MeshTest(absltest.TestCase):
         [(int(ids.shape[0]), c_len) for ids, c_len in chunks_1],
         [(1, 1)] * 7,
     )
+
+  def test_compute_flow_map_2d_and_3d_max_shift(self):
+    rng = np.random.default_rng(101)
+    canvas = rng.integers(30, 225, size=(240, 280), dtype=np.uint8)
+    tile_map_2d = {
+        (0, 0): canvas[0:160, 0:160],
+        (1, 0): canvas[2:162, 78:238],
+        (0, 1): canvas[77:237, 3:163],
+        (1, 1): canvas[79:239, 81:241],
+    }
+    off_xy = {
+        0: np.array([[[-82.0, 0.0], [-82.0, 0.0]], [[2.0, 0.0], [2.0, 0.0]]]),
+        1: np.array([[[3.0, 3.0], [0.0, 0.0]], [[-83.0, -83.0], [0.0, 0.0]]]),
+    }
+    for axis in (0, 1):
+      ref_map, ref_off = stitch_elastic.compute_flow_map(
+          tile_map_2d,
+          off_xy[axis],
+          axis=axis,
+          patch_size=(40, 40),
+          stride=(20, 20),
+      )
+      got_map, got_off = stitch_elastic.compute_flow_map(
+          tile_map_2d,
+          off_xy[axis],
+          axis=axis,
+          patch_size=(40, 40),
+          stride=(20, 20),
+          max_shift=24,
+          use_multi_device=True,
+      )
+      self.assertEqual(got_off, ref_off)
+      for k in ref_map:
+        np.testing.assert_allclose(
+            got_map[k][:2], ref_map[k][:2], rtol=1e-3, atol=1e-3, equal_nan=True
+        )
+
+    vol3d = rng.integers(30, 225, size=(1, 48, 80, 140), dtype=np.uint8)
+
+    class _TrackableArray(np.ndarray):
+      pass
+
+    live_refs: list[weakref.ref] = []
+    max_live_slabs = 0
+
+    class _LazyTile3D:
+
+      def __init__(self, data: np.ndarray):
+        self._data = data
+
+      def __getitem__(self, key):
+        nonlocal max_live_slabs
+        live_refs[:] = [r for r in live_refs if r() is not None]
+        slab = self._data[key].copy().view(_TrackableArray)
+        live_refs.append(weakref.ref(slab))
+        max_live_slabs = max(max_live_slabs, len(live_refs))
+        return slab
+
+    tile_map_3d = {
+        (0, 0): _LazyTile3D(vol3d[:, :, :, :64]),
+        (1, 0): _LazyTile3D(vol3d[:, :, :, 30:94]),
+        (2, 0): _LazyTile3D(vol3d[:, :, :, 60:124]),
+    }
+    off_3d = np.zeros((3, 1, 1, 3), dtype=np.float32)
+    off_3d[0, 0, 0, 0] = -34.0
+    off_3d[0, 0, 0, 1] = -34.0
+    ref_3d_m, ref_3d_o = stitch_elastic.compute_flow_map3d(
+        tile_map_3d,
+        tile_shape=(64, 80, 48),
+        offset_map=off_3d,
+        axis=0,
+        patch_size=(16, 16, 16),
+        stride=(8, 8, 8),
+    )
+    # Without max_shift, compute_flow_map3d should stream one seam pair at a
+    # time instead of retaining slabs from earlier seams in host RAM.
+    self.assertLessEqual(max_live_slabs, 2)
+    got_3d_m, got_3d_o = stitch_elastic.compute_flow_map3d(
+        tile_map_3d,
+        tile_shape=(64, 80, 48),
+        offset_map=off_3d,
+        axis=0,
+        patch_size=(16, 16, 16),
+        stride=(8, 8, 8),
+        max_shift=12,
+    )
+    self.assertEqual(got_3d_o, ref_3d_o)
+    for k in ref_3d_m:
+      np.testing.assert_allclose(
+          got_3d_m[k][:3],
+          ref_3d_m[k][:3],
+          rtol=1e-3,
+          atol=1e-3,
+          equal_nan=True,
+      )
+
+  def test_compute_flow_maps_xy(self):
+    rng = np.random.default_rng(123)
+    canvas = rng.integers(20, 235, size=(260, 260), dtype=np.uint8)
+    tile_map = {
+        (0, 0): canvas[0:160, 0:160],
+        (1, 0): canvas[2:162, 80:240],
+        (0, 1): canvas[78:238, 3:163],
+        (1, 1): canvas[80:240, 83:243],
+    }
+    cx, cy = stitch_rigid.compute_coarse_offsets(
+        (2, 2),
+        tile_map,
+        overlaps_xy=((75, 85), (75, 85)),
+        min_range=(10, 0),
+        min_overlap=50,
+        filter_size=6,
+    )
+    cx_2d = np.squeeze(cx)
+    cy_2d = np.squeeze(cy)
+
+    # Exercise fused XY (including NumPy scalar max_shift) and unfused fallbacks
+    # (anisotropic max_shift and anisotropic patch_size).
+    for patch_size, max_shift in (
+        ((40, 40), np.int64(16)),
+        ((40, 40), (16, 8)),
+        ((60, 40), 16),
+    ):
+      fx, off_x = stitch_elastic.compute_flow_map(
+          tile_map,
+          cx_2d,
+          0,
+          patch_size=patch_size,
+          stride=(20, 20),
+          max_shift=max_shift,
+      )
+      fy, off_y = stitch_elastic.compute_flow_map(
+          tile_map,
+          cy_2d,
+          1,
+          patch_size=patch_size,
+          stride=(20, 20),
+          max_shift=max_shift,
+      )
+      (fx_xy, off_x_xy), (fy_xy, off_y_xy) = (
+          stitch_elastic.compute_flow_maps_xy(
+              tile_map,
+              cx_2d,
+              cy_2d,
+              patch_size=patch_size,
+              stride=(20, 20),
+              max_shift=max_shift,
+          )
+      )
+      self.assertEqual(off_x_xy, off_x)
+      self.assertEqual(off_y_xy, off_y)
+      self.assertEqual(set(fx_xy.keys()), set(fx.keys()))
+      self.assertEqual(set(fy_xy.keys()), set(fy.keys()))
+      for k in fx:
+        np.testing.assert_allclose(
+            fx_xy[k], fx[k], rtol=1e-5, atol=1e-5, equal_nan=True
+        )
+      for k in fy:
+        np.testing.assert_allclose(
+            fy_xy[k], fy[k], rtol=1e-5, atol=1e-5, equal_nan=True
+        )
+
+    # Exercise fused single-axis (horizontal-only) non-square tiles.
+    tile_map_1x2 = {
+        (0, 0): canvas[0:140, 0:160],
+        (1, 0): canvas[2:142, 80:240],
+    }
+    cx_1x2 = np.array([[[-80.0, 0.0]], [[2.0, 0.0]]])
+    cy_1x2 = np.zeros((2, 1, 2), dtype=np.float32)
+    fx_1, off_x_1 = stitch_elastic.compute_flow_map(
+        tile_map_1x2,
+        cx_1x2,
+        0,
+        patch_size=(40, 40),
+        stride=(20, 20),
+        max_shift=16,
+    )
+    (fx_1_xy, off_x_1_xy), (fy_1_xy, off_y_1_xy) = (
+        stitch_elastic.compute_flow_maps_xy(
+            tile_map_1x2,
+            cx_1x2,
+            cy_1x2,
+            patch_size=(40, 40),
+            stride=(20, 20),
+            max_shift=16,
+        )
+    )
+    self.assertEqual(off_x_1_xy, off_x_1)
+    self.assertEmpty(fy_1_xy)
+    self.assertEmpty(off_y_1_xy)
+    self.assertEqual(set(fx_1_xy.keys()), set(fx_1.keys()))
+    for k in fx_1:
+      np.testing.assert_allclose(
+          fx_1_xy[k], fx_1[k], rtol=1e-5, atol=1e-5, equal_nan=True
+      )
+
+    # Malformed max_shift length should delegate to flow_field validation
+    # rather than raising IndexError in ms_iso.
+    with self.assertRaises(AssertionError):
+      stitch_elastic.compute_flow_maps_xy(
+          tile_map_1x2,
+          cx_1x2,
+          cy_1x2,
+          patch_size=(40, 40),
+          stride=(20, 20),
+          max_shift=(16,),
+      )
+
 
 if __name__ == '__main__':
   absltest.main()
