@@ -634,15 +634,151 @@ def aggregate_arrays(
   return fx_all, fy_all, x_all, nbors, key_to_idx
 
 
+_CANONICAL_SLOT_DIMS = np.array([0, 0, 1, 1], dtype=np.int32)
+
+
+def _has_canonical_slots(nbors_np: np.ndarray) -> bool:
+  """Returns True if nbors has 4 slots with valid rows matching [0, 0, 1, 1]."""
+  if nbors_np.ndim < 2 or nbors_np.shape[-2] != 4:
+    return False
+  valid = nbors_np[..., NeighborInfo.nbor_idx] >= 0
+  dims = nbors_np[..., NeighborInfo.dim]
+  return bool(np.all((~valid) | (dims == _CANONICAL_SLOT_DIMS)))
+
+
+def _slot_starts(
+    row: jnp.ndarray,
+    mult: int | jnp.ndarray,
+    mesh_spatial: tuple[int, ...],
+    axis_dim: int,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+  """Computes flow-to-neighbor start and target-mesh paste offsets ([z,] y, x)."""
+  flow_overlap = row[NeighborInfo.flow_size_overlap]
+  flow_ortho = row[NeighborInfo.flow_size_ortho]
+  offset_ortho = row[NeighborInfo.coarse_offset_ortho]
+
+  start_par = jnp.where(
+      mult == 1, mesh_spatial[-axis_dim - 1] - flow_overlap, 0
+  )
+  start_ortho = jnp.where(
+      mult * offset_ortho > 0, mesh_spatial[axis_dim - 2] - flow_ortho, 0
+  )
+  start_yx = (
+      start_ortho * (1 - axis_dim) + axis_dim * start_par,
+      start_ortho * axis_dim + (1 - axis_dim) * start_par,
+  )
+
+  tg_start_par = jnp.where(
+      mult == 1, 0, mesh_spatial[-axis_dim - 1] - flow_overlap
+  )
+  tg_start_ortho = jnp.where(
+      mult * offset_ortho < 0, mesh_spatial[axis_dim - 2] - flow_ortho, 0
+  )
+  tg_start_yx = (
+      tg_start_par * axis_dim + (1 - axis_dim) * tg_start_ortho,
+      tg_start_par * (1 - axis_dim) + axis_dim * tg_start_ortho,
+  )
+
+  if len(mesh_spatial) == 3:
+    offset_z = row[NeighborInfo.coarse_offset_z]
+    flow_z = row[NeighborInfo.flow_size_z]
+    start_z = jnp.where(mult * offset_z > 0, mesh_spatial[0] - flow_z, 0)
+    tg_start_z = jnp.where(mult * offset_z < 0, mesh_spatial[0] - flow_z, 0)
+    return (start_z, *start_yx), (tg_start_z, *tg_start_yx)
+  return start_yx, tg_start_yx
+
+
+_FINE_OFF_COLS = (
+    NeighborInfo.fine_off_x,
+    NeighborInfo.fine_off_y,
+    NeighborInfo.fine_off_z,
+)
+
+
+def _fine_offset(row: jnp.ndarray, dim: int) -> jnp.ndarray:
+  """Extracts [x, y(, z)] fine offset reshaped for broadcasting over a strip."""
+  return jnp.array([row[c] for c in _FINE_OFF_COLS[:dim]]).reshape(
+      (dim,) + (1,) * dim
+  )
+
+
+def _strip_gather_indices(
+    tg_start: Sequence[jax.Array],
+    mesh_spatial: tuple[int, ...],
+    flow_spatial: tuple[int, ...],
+) -> tuple[list[jax.Array], jax.Array]:
+  """Computes clipped 1D gather indices and spatial in-bounds mask."""
+  dim = len(mesh_spatial)
+  clipped = []
+  in_bounds: jax.Array | bool = True
+  for axis, (m_sz, f_sz, tg_s) in enumerate(
+      zip(mesh_spatial, flow_spatial, tg_start)
+  ):
+    rel = jnp.arange(m_sz) - tg_s
+    clipped.append(jnp.clip(rel, 0, f_sz - 1))
+    bcast_shape = (1,) * axis + (m_sz,) + (1,) * (dim - 1 - axis)
+    in_bounds = in_bounds & ((rel >= 0) & (rel < f_sz)).reshape(bcast_shape)
+  return clipped, jnp.asarray(in_bounds)
+
+
+def _gather_separable(
+    arr: jax.Array, indices: Sequence[jax.Array], leading_axes: int
+) -> jax.Array:
+  """Gathers along trailing spatial axes using separable 1D takes."""
+  out = arr
+  for axis, idx in enumerate(indices):
+    out = jnp.take(out, idx, axis=leading_axes + axis)
+  return out
+
+
+def _compose_strip(
+    nbor_flow: jnp.ndarray,
+    start: Sequence[jax.Array],
+    nbor_mesh: jnp.ndarray,
+    stride: map_utils.StrideZYX,
+) -> jnp.ndarray:
+  """Composes a neighbor strip flow with nbor_mesh without 3D promotion."""
+  spatial_dim = nbor_mesh.shape[0]
+  stride_vec = map_utils._as_vec(stride, spatial_dim)  # pylint: disable=protected-access
+  query_coords = []
+  for a in range(spatial_dim):
+    f_sz = nbor_flow.shape[1 + a]
+    bcast_shape = (1,) * a + (f_sz,) + (1,) * (spatial_dim - 1 - a)
+    q_a = (
+        jnp.arange(f_sz).reshape(bcast_shape)
+        + start[a]
+        + nbor_flow[spatial_dim - 1 - a] / float(stride_vec[a])
+    )
+    query_coords.append(q_a)
+
+  # Linear interpolation of the neighbor reference grid at query_coords cancels
+  # the flow reference grid identically, leaving only nbor_flow[c].
+  return jnp.stack(
+      [
+          jax.scipy.ndimage.map_coordinates(
+              nbor_mesh[c],
+              query_coords,
+              order=1,
+              mode='constant',
+              cval=np.nan,
+          )
+          + nbor_flow[c]
+          for c in range(spatial_dim)
+      ],
+      axis=0,
+  )
+
+
 @ft.partial(jax.jit, static_argnames=['stride', 'dim'])
 def _apply_flow(
     base_mesh: jnp.ndarray,
     nbor_mesh: jnp.ndarray,
     nbor_flow: jnp.ndarray,
-    mult: int,
-    stride: Vector,
+    mult: int | jnp.ndarray,
+    stride: float | tuple[float, ...],
     nbor_data: jnp.ndarray,
     dim: int,
+    valid_nbor: bool | jnp.ndarray = True,
 ) -> jnp.ndarray:
   """Updates mesh with data for a neighboring tile.
 
@@ -654,100 +790,36 @@ def _apply_flow(
     stride: [z]yx stride for the flow and mesh data
     nbor_data: [8 or 11] array of neighbor info
     dim: 0 if processing a horizontal (x) NN, 1 if vertical (y)
+    valid_nbor: boolean scalar indicating whether this neighbor slot is active
 
   Returns:
     base_mesh, with part corresponding to neighboring tile updated
   """
-  flow_overlap = nbor_data[NeighborInfo.flow_size_overlap]
-  flow_ortho = nbor_data[NeighborInfo.flow_size_ortho]
-  offset_ortho = nbor_data[NeighborInfo.coarse_offset_ortho]
+  if nbor_flow.size == 0:
+    return base_mesh
 
-  start_par = jnp.where(mult == 1, nbor_mesh.shape[-dim - 1] - flow_overlap, 0)
-  start_ortho = jnp.where(
-      ((mult == 1) & (offset_ortho > 0)) | ((mult == -1) & (offset_ortho < 0)),
-      nbor_mesh.shape[dim - 2] - flow_ortho,
-      0,
-  )
-
-  # yx
-  start = jnp.array(
-      [
-          start_ortho * (1 - dim) + dim * start_par,  #
-          start_ortho * dim + (1 - dim) * start_par,
-      ],
-      dtype=int,
-  )
+  spatial_dim = base_mesh.shape[0]
+  mesh_spatial = tuple(base_mesh.shape[1:])
+  start, tg_start = _slot_starts(nbor_data, mult, mesh_spatial, dim)
 
   # Compute the updated mesh part by composing the neighbor mesh with
   # the corresponding flow data.
-  nbor_flow = mult * jax.lax.dynamic_index_in_dim(
-      nbor_flow, nbor_data[NeighborInfo.flow_idx], axis=1, keepdims=False
+  safe_flow_idx = jnp.maximum(nbor_data[NeighborInfo.flow_idx], 0)
+  nbor_flow_slice = mult * jax.lax.dynamic_index_in_dim(
+      nbor_flow, safe_flow_idx, axis=1, keepdims=False
   )
+  update = _compose_strip(nbor_flow_slice, start, nbor_mesh, stride)
+  update = update + mult * _fine_offset(nbor_data, spatial_dim)
 
-  if base_mesh.shape[0] == 3:
-    offset_z = nbor_data[NeighborInfo.coarse_offset_z]
-    flow_z = nbor_data[NeighborInfo.flow_size_z]
-    start_z = jnp.where(
-        ((mult == 1) & (offset_z > 0)) | ((mult == -1) & (offset_z < 0)),
-        nbor_mesh.shape[-3] - flow_z,
-        0,
-    )
-    start = jnp.r_[start_z, start]
-    nbor_flow_3d = nbor_flow
-    nbor_mesh_3d = nbor_mesh
-  else:
-    # Add a 3rd spatial dimension as required by compose_maps_fast.
-    nbor_flow_3d = nbor_flow[:, None, ...]
-    nbor_mesh_3d = nbor_mesh[:, None, ...]
-
-  update = map_utils.compose_maps_fast(
-      nbor_flow_3d,
-      start,  # pyrefly: ignore[bad-argument-type]
-      stride,
-      nbor_mesh_3d,
-      jnp.zeros_like(start),  # pyrefly: ignore[bad-argument-type]
-      stride,
-      mode='constant',
+  # Paste the updated mesh part into the current mesh using 1D separable gather
+  # instead of unaligned dynamic_update_slice (avoids scalar VPU loops on TPU).
+  gather_idx, spatial_in_bounds = _strip_gather_indices(
+      tg_start, mesh_spatial, tuple(update.shape[1:])
   )
-
-  if base_mesh.shape[0] == 2:
-    update = update[:, 0, ...]
-    update += mult * jnp.array(
-        [nbor_data[NeighborInfo.fine_off_x], nbor_data[NeighborInfo.fine_off_y]]
-    ).reshape(2, 1, 1)
-  else:
-    update += mult * jnp.array([
-        nbor_data[NeighborInfo.fine_off_x],
-        nbor_data[NeighborInfo.fine_off_y],
-        nbor_data[NeighborInfo.fine_off_z],
-    ]).reshape(3, 1, 1, 1)
-
-  # Paste the updated mesh part into the current mesh.
-  tg_start_par = jnp.where(
-      mult == 1, 0, nbor_mesh.shape[-dim - 1] - flow_overlap
-  )
-  tg_start_ortho = jnp.where(
-      ((mult == 1) & (offset_ortho < 0)) | ((mult == -1) & (offset_ortho > 0)),
-      nbor_mesh.shape[dim - 2] - flow_ortho,
-      0,
-  )
-  tg_start = (
-      0,  # vector component (xyz) dimension
-      tg_start_par * dim + (1 - dim) * tg_start_ortho,
-      tg_start_par * (1 - dim) + dim * tg_start_ortho,
-  )
-
-  if base_mesh.shape[0] == 3:
-    tg_start_z = jnp.where(
-        ((mult == 1) & (offset_z < 0)) | ((mult == -1) & (offset_z > 0)),  # pyrefly: ignore[unbound-name]
-        nbor_mesh.shape[-3] - flow_z,  # pyrefly: ignore[unbound-name]
-        0,
-    )
-    tg_start = (0, tg_start_z) + tg_start[1:]
-
-  previous = jax.lax.dynamic_slice(base_mesh, tg_start, nbor_flow.shape)
-  return jax.lax.dynamic_update_slice(
-      base_mesh, jnp.where(jnp.isnan(update), previous, update), tg_start
+  in_bounds = valid_nbor & spatial_in_bounds
+  sampled = _gather_separable(update, gather_idx, leading_axes=1)
+  return jnp.where(
+      in_bounds[None, ...] & ~jnp.isnan(sampled), sampled, base_mesh
   )
 
 
@@ -758,7 +830,7 @@ def _update_mesh(
     x: jnp.ndarray,
     fx: jnp.ndarray,
     fy: jnp.ndarray,
-    stride: Vector = (20, 20),
+    stride: float | tuple[float, ...] = (20, 20),
 ) -> jnp.ndarray:
   """Updates mesh with data for a neighboring tile.
 
@@ -779,7 +851,10 @@ def _update_mesh(
   # -1 -> flow tells us how to move neighbor to match us (prev=us, post=nbor)
   # +1 -> flow tells us how to move us to match neighbor (prev=nbor, post=us)
   mult = jnp.where(nbor_idx == flow_idx, 1, -1)
-  nbor_mesh = jax.lax.dynamic_index_in_dim(x, nbor_idx, axis=1, keepdims=False)
+  safe_nbor_idx = jnp.maximum(nbor_idx, 0)
+  nbor_mesh = jax.lax.dynamic_index_in_dim(
+      x, safe_nbor_idx, axis=1, keepdims=False
+  )
   unused = 1
   # pylint: disable=g-long-lambda
   return (  # pyrefly: ignore[bad-return]
@@ -802,6 +877,23 @@ def _update_mesh(
   # pylint: enable=g-long-lambda
 
 
+def _compute_target_mesh_scan(
+    nbor_data: jnp.ndarray,
+    x: jnp.ndarray,
+    fx: jnp.ndarray,
+    fy: jnp.ndarray,
+    stride: float | tuple[float, ...],
+) -> jnp.ndarray:
+  """Computes a tile target mesh via lax.scan over arbitrary neighbor rows."""
+  dim = x.shape[0]
+  mesh = jnp.full((dim,) + tuple(x.shape[-dim:]), np.nan, dtype=x.dtype)
+  return jax.lax.scan(
+      ft.partial(_update_mesh, x=x, fx=fx, fy=fy, stride=stride),
+      mesh,
+      nbor_data,
+  )[0]
+
+
 def compute_target_mesh(
     nbor_data: jnp.ndarray,
     x: jnp.ndarray,
@@ -822,8 +914,14 @@ def compute_target_mesh(
     vmap(partial(compute_target_mesh, x=x, fx=fx, fy=fy))(nbors)
 
   Args:
-    nbor_data: [4, 8 or 11] array of neighbor info; -1 in nbor and flow indices
-      indicates invalid (missing) entries
+    nbor_data: [4, 8 or 11] array of neighbor info as produced by
+      `aggregate_arrays`, with slots (0, 1) horizontal (`dim=0`) and slots
+      (2, 3) vertical (`dim=1`); -1 in nbor and flow indices indicates invalid
+      (missing) entries. Non-4-row tables (and concrete 4-row tables with
+      non-canonical `NeighborInfo.dim` layouts) are dispatched via `lax.scan` on
+      each row's `NeighborInfo.dim`; under `jax.jit`/`jax.vmap`, 4-row tables
+      assume canonical `(0, 0, 1, 1)` slot dims and ignore rows with a
+      mismatched `dim`.
     x: [2 or 3, n, [z, ]y, x] array with node positions
     fx: [2 or 3, n, [z, ]y, x] array with flow data for horizontal neighbors
     fy: [2 or 3, n, [z, ]y, x] array with flow data for vertical neighbors
@@ -832,26 +930,269 @@ def compute_target_mesh(
   Returns:
     [2 or 3, [z, ]y, x] array of target positions
   """
-  # When used within vmap/jit, dynamic_update_slice with the pasted content
-  # extending beyond the updated array will cause the whole update to fail.
-  # To mitigate this, extend the buffer sufficiently to ensure that the
-  # pasted content (fx, fy) will always fit.
+  use_unrolled = nbor_data.shape[0] == 4 and (
+      isinstance(nbor_data, jax.core.Tracer)
+      or _has_canonical_slots(np.asarray(nbor_data))
+  )
+  if use_unrolled:
+    dim = x.shape[0]
+    mesh = jnp.full((dim,) + tuple(x.shape[-dim:]), np.nan, dtype=x.dtype)
+    # aggregate_arrays always populates slots (0, 1) as horizontal (dim=0)
+    # neighbors and slots (2, 3) as vertical (dim=1) neighbors. Unrolling
+    # directly avoids lax.cond branch duplication under jax.vmap.
+    for slot_idx, flow_arr, axis_dim in (
+        (0, fx, 0),
+        (1, fx, 0),
+        (2, fy, 1),
+        (3, fy, 1),
+    ):
+      row = nbor_data[slot_idx]
+      nbor_idx = row[NeighborInfo.nbor_idx]
+      flow_idx = row[NeighborInfo.flow_idx]
+      valid_nbor = (nbor_idx >= 0) & (row[NeighborInfo.dim] == axis_dim)
+      mult = jnp.where(nbor_idx == flow_idx, 1, -1)
+      safe_nbor_idx = jnp.maximum(nbor_idx, 0)
+      nbor_mesh = jax.lax.dynamic_index_in_dim(
+          x, safe_nbor_idx, axis=1, keepdims=False
+      )
+      mesh = _apply_flow(
+          mesh,
+          nbor_mesh,
+          flow_arr,
+          mult,
+          stride,
+          row,
+          axis_dim,
+          valid_nbor=valid_nbor,
+      )
+    return mesh
+
+  return _compute_target_mesh_scan(nbor_data, x, fx, fy, stride)
+
+
+def _eval_compiled_target_mesh(
+    base_idx: jax.Array,
+    frac: jax.Array,
+    bias: jax.Array,
+    x: jax.Array,
+) -> jax.Array:
+  """Evaluates precompiled bilinear/trilinear target mesh operator."""
   dim = x.shape[0]
-  zyx_size = list(x.shape[-dim:])
-  for i in range(dim):
-    zyx_size[i] += max(fy.shape[-dim + i], fx.shape[-dim + i])
+  x_flat = x.reshape(dim, -1)
+  frac = frac.astype(x.dtype)
+  axis_strides = [1]
+  for sz in reversed(x.shape[-dim + 1 :]):
+    axis_strides.append(axis_strides[-1] * sz)
+  axis_strides.reverse()
 
-  # Scan over neighbors (currently this is always exactly 4 and so
-  # could just be explicitly unrolled).
-  mesh = jnp.full([dim] + zyx_size, np.nan)
-  updated = jax.lax.scan(
-      ft.partial(_update_mesh, x=x, fx=fx, fy=fy, stride=stride),
-      mesh,
-      nbor_data,
-  )[0]
+  def _interp(axis: int, idx: jax.Array) -> jax.Array:
+    if axis == dim:
+      return x_flat[:, idx]
+    w1 = frac[axis : axis + 1]
+    return (1.0 - w1) * _interp(axis + 1, idx) + w1 * _interp(
+        axis + 1, idx + axis_strides[axis]
+    )
 
-  # Cut the array back to the desired shape.
-  if dim == 2:
-    return updated[:, : x.shape[-2], : x.shape[-1]]
-  else:
-    return updated[:, : x.shape[-3], : x.shape[-2], : x.shape[-1]]
+  return _interp(0, base_idx) + bias
+
+
+def _fallback_target_mesh_eval(
+    nbors: jax.Array,
+    fx: jax.Array,
+    fy: jax.Array,
+    x: jax.Array,
+    *,
+    stride: float | tuple[float, ...],
+) -> jax.Array:
+  """Fallback target mesh evaluator for degenerate or custom neighbor tables."""
+  dim = x.shape[0]
+  if x.shape[1] == 0 or nbors.shape[0] == 0:
+    return jnp.full(
+        (dim, nbors.shape[0]) + tuple(x.shape[-dim:]),
+        np.nan,
+        dtype=x.dtype,
+    )
+  out = jax.vmap(
+      ft.partial(_compute_target_mesh_scan, x=x, fx=fx, fy=fy, stride=stride)
+  )(nbors)
+  perm = (1, 0) + tuple(range(2, out.ndim))
+  return jnp.transpose(out, perm)
+
+
+@ft.partial(jax.jit, static_argnames=('stride', 'spatial'))
+def _compile_target_mesh_jit(
+    nbors: jax.Array,
+    fx: jax.Array,
+    fy: jax.Array,
+    stride: tuple[float, ...],
+    spatial: tuple[int, ...],
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Precomputes 2D/3D multilinear gather indices, weights, and affine biases."""
+  dim = len(spatial)
+
+  def _compile_tile(nbor_data: jax.Array):
+    base_idx = jnp.zeros(spatial, dtype=jnp.int32)
+    frac = jnp.zeros((dim,) + spatial, dtype=jnp.float32)
+    bias = jnp.full((dim,) + spatial, jnp.nan, dtype=jnp.float32)
+
+    for slot_idx, flow_arr, axis_dim in (
+        (0, fx, 0),
+        (1, fx, 0),
+        (2, fy, 1),
+        (3, fy, 1),
+    ):
+      if flow_arr.size == 0:
+        continue
+      row = nbor_data[slot_idx]
+      nbor_idx = row[NeighborInfo.nbor_idx]
+      flow_idx = row[NeighborInfo.flow_idx]
+      valid_nbor = (nbor_idx >= 0) & (row[NeighborInfo.dim] == axis_dim)
+      mult = jnp.where(nbor_idx == flow_idx, 1, -1)
+      safe_nbor_idx = jnp.maximum(nbor_idx, 0)
+      safe_flow_idx = jnp.maximum(flow_idx, 0)
+
+      start, tg_start = _slot_starts(row, mult, spatial, axis_dim)
+      nbor_flow_slice = mult * jax.lax.dynamic_index_in_dim(
+          flow_arr, safe_flow_idx, axis=1, keepdims=False
+      )
+      flow_spatial = tuple(nbor_flow_slice.shape[1:])
+
+      valid_f: jax.Array | bool = True
+      q_axes = []
+      qf_axes = []
+      for a in range(dim):
+        bcast_shape = (1,) * a + (flow_spatial[a],) + (1,) * (dim - 1 - a)
+        q_a = (
+            jnp.arange(flow_spatial[a], dtype=jnp.float32).reshape(bcast_shape)
+            + start[a]
+            + nbor_flow_slice[dim - 1 - a] / stride[a]
+        )
+        qf_a = jnp.floor(q_a)
+        valid_f = (
+            valid_f
+            & jnp.isfinite(q_a)
+            & (qf_a >= 0.0)
+            & (qf_a + 1.0 < float(spatial[a]))
+        )
+        q_axes.append(q_a)
+        qf_axes.append(qf_a)
+      valid_f = jnp.asarray(valid_f)
+
+      b_idx_f = safe_nbor_idx
+      w1_axes = []
+      for a in range(dim):
+        i0_a = jnp.clip(
+            jnp.where(valid_f, qf_axes[a], 0.0).astype(jnp.int32),
+            0,
+            spatial[a] - 2,
+        )
+        b_idx_f = b_idx_f * spatial[a] + i0_a
+        w1_axes.append(
+            jnp.where(valid_f, q_axes[a] - qf_axes[a], 0.0).astype(jnp.float32)
+        )
+
+      # Linear interpolation of the neighbor reference grid at q cancels the
+      # flow reference grid identically, leaving only flow + fine_offset.
+      bias_f = (nbor_flow_slice + mult * _fine_offset(row, dim)).astype(
+          jnp.float32
+      )
+
+      gather_idx, spatial_in_bounds = _strip_gather_indices(
+          tg_start, spatial, flow_spatial
+      )
+      in_bounds = (
+          valid_nbor
+          & spatial_in_bounds
+          & _gather_separable(valid_f, gather_idx, leading_axes=0)
+      )
+      base_idx = jnp.where(
+          in_bounds,
+          _gather_separable(b_idx_f, gather_idx, leading_axes=0),
+          base_idx,
+      )
+      frac_s = _gather_separable(
+          jnp.stack(w1_axes, axis=0), gather_idx, leading_axes=1
+      )
+      frac = jnp.where(in_bounds[None, ...], frac_s, frac)
+      bias_s = _gather_separable(bias_f, gather_idx, leading_axes=1)
+      bias = jnp.where(in_bounds[None, ...], bias_s, bias)
+
+    return base_idx, frac, bias
+
+  base_all, frac_all, bias_all = jax.vmap(_compile_tile)(nbors)
+  perm = (1, 0) + tuple(range(2, dim + 2))
+  return (
+      base_all,
+      jnp.transpose(frac_all, perm),
+      jnp.transpose(bias_all, perm),
+  )
+
+
+def build_target_mesh_fn(
+    nbors: np.ndarray | jax.Array,
+    fx: np.ndarray | jax.Array,
+    fy: np.ndarray | jax.Array,
+    stride: map_utils.StrideZYX,
+    mesh_shape: Sequence[int],
+) -> jax.tree_util.Partial:
+  """Precompiles target-mesh evaluation into a flat bilinear/trilinear gather.
+
+  Eliminates per-FIRE-step `vmap(compute_target_mesh)` coordinate composition,
+  dynamic neighbor slicing, and `fx`/`fy` arrays from the relaxation loop carry.
+  Assumes tile mesh node positions `x` are finite; if a winning neighbor slot
+  gathers `NaN` from `x`, it will not fall back to an earlier overlapping slot.
+
+  Args:
+    nbors: [n_tiles, 4, 8 or 11] neighbor metadata table from `aggregate_arrays`
+      (slots (0, 1) horizontal `dim=0`, slots (2, 3) vertical `dim=1`;
+      non-canonical slot layouts automatically fall back to `lax.scan`)
+    fx: [dim, n_tiles, *flow_x_shape] horizontal seam flow array
+    fy: [dim, n_tiles, *flow_y_shape] vertical seam flow array
+    stride: [z]yx stride for the flow and mesh data
+    mesh_shape: shape of the mesh array `x` ([2, n, y, x] or [3, n, z, y, x])
+
+  Returns:
+    PyTree-compatible `jax.tree_util.Partial` callable `prev_fn(x)` suitable for
+    passing directly to `mesh.relax_mesh(..., prev_fn=prev_fn)`.
+  """
+  dim = int(mesh_shape[0]) if mesh_shape else -1
+  if dim not in (2, 3):
+    raise ValueError(
+        f'Unsupported mesh dimensionality: {dim}. Expected 2 or 3.'
+    )
+  if len(mesh_shape) != dim + 2:
+    raise ValueError(
+        f'Expected {dim + 2}D mesh_shape for dim={dim}, got {mesh_shape}.'
+    )
+  n_tiles = int(mesh_shape[1])
+  spatial = tuple(int(s) for s in mesh_shape[2:])
+  nbors_np = np.asarray(nbors, dtype=np.int32)
+  min_nbor_cols = 8 if dim == 2 else 11
+  if nbors_np.ndim != 3 or nbors_np.shape[2] < min_nbor_cols:
+    raise ValueError(
+        f'Expected 3D nbors with at least {min_nbor_cols} columns for'
+        f' dim={dim}, got shape {nbors_np.shape}.'
+    )
+  nbors_dev = jnp.asarray(nbors_np, dtype=jnp.int32)
+  fx_dev = jnp.asarray(fx, dtype=jnp.float32)
+  fy_dev = jnp.asarray(fy, dtype=jnp.float32)
+  stride_vec = tuple(
+      float(v) for v in map_utils._as_vec(stride, dim)  # pylint: disable=protected-access
+  )
+
+  if (
+      n_tiles == 0
+      or not _has_canonical_slots(nbors_np)
+      or any(s < 2 for s in spatial)
+  ):
+    return jax.tree_util.Partial(
+        ft.partial(_fallback_target_mesh_eval, stride=stride_vec),
+        nbors_dev,
+        fx_dev,
+        fy_dev,
+    )
+
+  base_idx, frac, bias = _compile_target_mesh_jit(
+      nbors_dev, fx_dev, fy_dev, stride_vec, spatial
+  )
+  return jax.tree_util.Partial(_eval_compiled_target_mesh, base_idx, frac, bias)

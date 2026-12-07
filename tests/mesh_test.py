@@ -23,9 +23,35 @@ from absl.testing import absltest
 import jax
 import jax.numpy as jnp
 import numpy as np
+from sofima import flow_utils
 from sofima import mesh
 from sofima import stitch_elastic
 from sofima import stitch_rigid
+
+
+def _stitch_prev_fn_for_test(x_cur, *, fx_arr, fy_arr, nbors_arr):
+  out = jax.vmap(
+      lambda nb: stitch_elastic.compute_target_mesh(
+          nb, x_cur, fx_arr, fy_arr, stride=(20, 20)
+      )
+  )(nbors_arr)
+  return jnp.transpose(out, [1, 0, 2, 3])
+
+
+def _scan_target_mesh_for_test(nbors, meshes, fx_arr, fy_arr, stride):
+  dim = meshes.shape[0]
+  init = jnp.full((dim,) + meshes.shape[-dim:], np.nan, dtype=meshes.dtype)
+  out = jax.vmap(
+      lambda nb: jax.lax.scan(
+          lambda m, row: stitch_elastic._update_mesh(  # pylint: disable=protected-access
+              m, row, meshes, fx_arr, fy_arr, stride=stride
+          ),
+          init,
+          nb,
+      )[0]
+  )(jnp.asarray(nbors))
+  perm = (1, 0) + tuple(range(2, out.ndim))
+  return np.transpose(np.asarray(out), perm)
 
 
 class MeshTest(absltest.TestCase):
@@ -446,6 +472,27 @@ class MeshTest(absltest.TestCase):
     )
     np.testing.assert_allclose(ms_free, 0.0, atol=2e-2)
 
+  def test_stitch_elastic_compute_target_mesh_unrolled(self):
+    # 2 horizontally adjacent tiles of shape [2, 8, 10] with 3-column overlap.
+    x = np.zeros((2, 2, 8, 10), dtype=np.float32)
+    fx = np.zeros((2, 2, 8, 3), dtype=np.float32)
+    fy = np.zeros((2, 2, 3, 10), dtype=np.float32)
+    fx[0, 0, :, :] = -2.5
+
+    nbor_data = np.full((4, 8), -1, dtype=np.int32)
+    # Tile 0 looks right to neighbor tile 1 using flow index 0 (mult = -1).
+    nbor_data[0] = [1, 0, 0, 8, 3, 0, 0, 0]
+    target = np.asarray(
+        stitch_elastic.compute_target_mesh(
+            nbor_data, x, fx, fy, stride=(20, 20)
+        )
+    )
+    self.assertEqual(target.shape, (2, 8, 10))
+    self.assertTrue(np.all(np.isnan(target[:, :, :7])))
+    self.assertTrue(np.all(np.isnan(target[:, 7, 7:])))
+    np.testing.assert_allclose(target[0, :7, 7:], 2.5, atol=1e-5)
+    np.testing.assert_allclose(target[1, :7, 7:], 0.0, atol=1e-5)
+
   def test_relax_mesh_fused_matches_stepwise_verlet(self):
     rng = np.random.default_rng(7)
     x0 = rng.normal(0.0, 2.0, size=(2, 1, 16, 16)).astype(np.float32)
@@ -820,6 +867,294 @@ class MeshTest(absltest.TestCase):
         [(int(ids.shape[0]), c_len) for ids, c_len in chunks_1],
         [(1, 1)] * 7,
     )
+
+  def test_stitch_elastic_target_mesh_and_compiled_prev_fn(self):
+    rng = np.random.default_rng(123)
+    canvas = rng.integers(20, 235, size=(260, 260), dtype=np.uint8)
+    tile_map = {
+        (0, 0): canvas[0:160, 0:160],
+        (1, 0): canvas[2:162, 80:240],
+        (0, 1): canvas[78:238, 3:163],
+        (1, 1): canvas[80:240, 83:243],
+    }
+    mask_map = {k: np.zeros_like(v, dtype=bool) for k, v in tile_map.items()}
+    mask_map[(0, 0)][:12, :12] = True
+
+    cx, cy = stitch_rigid.compute_coarse_offsets(
+        (2, 2),
+        tile_map,
+        overlaps_xy=((75, 85), (75, 85)),
+        min_range=(10, 0),
+        min_overlap=50,
+        filter_size=6,
+        mask_map=mask_map,
+    )
+    coarse_mesh = stitch_rigid.optimize_coarse_mesh(cx, cy)[:, 0, ...]
+    cx_2d = np.squeeze(cx)
+    cy_2d = np.squeeze(cy)
+    fx, off_x = stitch_elastic.compute_flow_map(
+        tile_map, cx_2d, 0, patch_size=(40, 40), stride=(20, 20), max_shift=16
+    )
+    fy, off_y = stitch_elastic.compute_flow_map(
+        tile_map, cy_2d, 1, patch_size=(40, 40), stride=(20, 20), max_shift=16
+    )
+    fx_clean = flow_utils.clean_flow_batch_jax(fx, 1.1, 1.1, 20.0, 10.0)
+    fy_clean = flow_utils.clean_flow_batch_jax(fy, 1.1, 1.1, 20.0, 10.0)
+    data_x = (cx_2d, fx_clean, off_x)
+    data_y = (cy_2d, fy_clean, off_y)
+    fx_arr, fy_arr, meshes, nbors, key_to_idx = stitch_elastic.aggregate_arrays(
+        data_x, data_y, list(tile_map.keys()), coarse_mesh, (20, 20), (160, 160)
+    )
+    del key_to_idx
+    fn = jax.jit(
+        jax.vmap(
+            lambda nb: stitch_elastic.compute_target_mesh(
+                nb, meshes, fx_arr, fy_arr, stride=(20, 20)
+            )
+        )
+    )
+    target = np.transpose(np.asarray(fn(jnp.asarray(nbors))), [1, 0, 2, 3])
+    ref_target = _scan_target_mesh_for_test(
+        nbors, meshes, fx_arr, fy_arr, stride=(20, 20)
+    )
+    self.assertEqual(target.shape, meshes.shape)
+    self.assertTrue(np.any(np.isfinite(target)))
+    np.testing.assert_allclose(
+        target, ref_target, rtol=1e-5, atol=1e-5, equal_nan=True
+    )
+    cfg_stitch = mesh.IntegrationConfig(
+        dt=0.001,
+        gamma=0.0,
+        k0=0.01,
+        k=0.1,
+        stride=(20, 20),
+        num_iters=20,
+        max_iters=60,
+        stop_v_max=1e-3,
+    )
+    prev_fn = jax.jit(
+        lambda x_cur: jnp.transpose(
+            jax.vmap(
+                lambda nb: stitch_elastic.compute_target_mesh(
+                    nb, x_cur, fx_arr, fy_arr, stride=(20, 20)
+                )
+            )(jnp.asarray(nbors)),
+            [1, 0, 2, 3],
+        )
+    )
+    relaxed, _, _ = mesh.relax_mesh(meshes, None, cfg_stitch, prev_fn=prev_fn)
+    self.assertTrue(np.all(np.isfinite(relaxed)))
+
+    p_fn_1 = jax.tree_util.Partial(
+        _stitch_prev_fn_for_test,
+        fx_arr=jnp.asarray(fx_arr),
+        fy_arr=jnp.asarray(fy_arr),
+        nbors_arr=jnp.asarray(nbors),
+    )
+    rel_1, _, _ = mesh.relax_mesh(meshes, None, cfg_stitch, prev_fn=p_fn_1)
+    np.testing.assert_allclose(rel_1, relaxed, rtol=1e-5, atol=1e-5)
+    cache_after_first = mesh._relax_mesh_jit._cache_size()  # pylint: disable=protected-access
+    p_fn_2 = jax.tree_util.Partial(
+        _stitch_prev_fn_for_test,
+        fx_arr=jnp.asarray(fx_arr) * 1.01,
+        fy_arr=jnp.asarray(fy_arr) * 1.01,
+        nbors_arr=jnp.asarray(nbors),
+    )
+    rel_2, _, _ = mesh.relax_mesh(meshes, None, cfg_stitch, prev_fn=p_fn_2)
+    self.assertTrue(np.all(np.isfinite(rel_2)))
+    self.assertEqual(
+        mesh._relax_mesh_jit._cache_size(),  # pylint: disable=protected-access
+        cache_after_first,
+    )
+
+    # Verify compiled target mesh operator + cache reuse.
+    compiled_prev = stitch_elastic.build_target_mesh_fn(
+        nbors, fx_arr, fy_arr, stride=(20, 20), mesh_shape=meshes.shape
+    )
+    compiled_target = np.asarray(compiled_prev(jnp.asarray(meshes)))
+    np.testing.assert_allclose(
+        compiled_target, target, rtol=1e-5, atol=1e-5, equal_nan=True
+    )
+    rel_comp_1, _, _ = mesh.relax_mesh(
+        meshes, None, cfg_stitch, prev_fn=compiled_prev
+    )
+    np.testing.assert_allclose(rel_comp_1, relaxed, rtol=1e-5, atol=1e-5)
+    cache_comp = mesh._relax_mesh_jit._cache_size()  # pylint: disable=protected-access
+    compiled_prev_2 = stitch_elastic.build_target_mesh_fn(
+        nbors,
+        fx_arr * 1.02,
+        fy_arr * 0.98,
+        stride=(20, 20),
+        mesh_shape=meshes.shape,
+    )
+    rel_comp_2, _, _ = mesh.relax_mesh(
+        meshes, None, cfg_stitch, prev_fn=compiled_prev_2
+    )
+    self.assertTrue(np.all(np.isfinite(rel_comp_2)))
+    self.assertEqual(
+        mesh._relax_mesh_jit._cache_size(),  # pylint: disable=protected-access
+        cache_comp,
+    )
+
+    # Non-canonical slot layout (dim=1 row placed in slot 0) falls back cleanly
+    # for non-tuple sequence strides and concrete compute_target_mesh calls.
+    nbors_swapped = nbors[:, [2, 3, 0, 1], :]
+    swapped_fn = stitch_elastic.build_target_mesh_fn(
+        nbors_swapped, fx_arr, fy_arr, stride=[20, 20], mesh_shape=meshes.shape
+    )
+    swapped_got = np.asarray(swapped_fn(jnp.asarray(meshes)))
+    swapped_ref = _scan_target_mesh_for_test(
+        nbors_swapped, meshes, fx_arr, fy_arr, stride=(20, 20)
+    )
+    np.testing.assert_allclose(
+        swapped_got, swapped_ref, rtol=1e-5, atol=1e-5, equal_nan=True
+    )
+    concrete_swapped = np.asarray(
+        stitch_elastic.compute_target_mesh(
+            nbors_swapped[0], meshes, fx_arr, fy_arr, stride=(20, 20)
+        )
+    )
+    np.testing.assert_allclose(
+        concrete_swapped,
+        swapped_ref[:, 0],
+        rtol=1e-5,
+        atol=1e-5,
+        equal_nan=True,
+    )
+
+    # float64 meshes under jax.enable_x64() preserve partition-of-unity weight
+    # precision without float32 (1 - frac) drift at large coordinates.
+    with jax.enable_x64():
+      x_f64 = jnp.asarray(meshes, dtype=jnp.float64) + 1e7
+      got_f64 = np.asarray(compiled_prev(x_f64))
+      self.assertEqual(got_f64.dtype, np.float64)
+      finite_mask = np.isfinite(compiled_target)
+      np.testing.assert_allclose(
+          got_f64[finite_mask] - 1e7,
+          compiled_target[finite_mask],
+          rtol=1e-5,
+          atol=1e-4,
+      )
+
+    # Empty tile batch (n_tiles == 0) evaluates cleanly directly and under jit.
+    empty_x = jnp.zeros((2, 0, 6, 8), dtype=jnp.float32)
+    empty_nbors = np.zeros((0, 4, 8), dtype=np.int32)
+    empty_fx = np.zeros((2, 0, 6, 4), dtype=np.float32)
+    empty_fy = np.zeros((2, 0, 4, 8), dtype=np.float32)
+    empty_fn = stitch_elastic.build_target_mesh_fn(
+        empty_nbors,
+        empty_fx,
+        empty_fy,
+        stride=[20, 20],
+        mesh_shape=empty_x.shape,
+    )
+    empty_out = jax.jit(empty_fn)(empty_x)
+    self.assertEqual(empty_out.shape, empty_x.shape)
+    self.assertEqual(empty_out.dtype, empty_x.dtype)
+
+    # Unsupported mesh dimensionality, mismatched mesh_shape rank, and
+    # malformed/too-narrow nbors arrays raise ValueError.
+    with self.assertRaisesRegex(ValueError, 'Unsupported mesh dimensionality'):
+      stitch_elastic.build_target_mesh_fn(
+          empty_nbors,
+          empty_fx,
+          empty_fy,
+          stride=(20, 20),
+          mesh_shape=(4, 1, 6, 8),
+      )
+    for bad_shape in ((2,), (2, 1, 4, 6, 8), (3, 1, 6, 8)):
+      with self.assertRaises(ValueError):
+        stitch_elastic.build_target_mesh_fn(
+            empty_nbors,
+            empty_fx,
+            empty_fy,
+            stride=(20, 20),
+            mesh_shape=bad_shape,
+        )
+    for bad_nbors, bad_mesh_shape, bad_stride in (
+        (np.zeros((1, 4, 8), dtype=np.int32), (3, 1, 4, 6, 8), (10, 20, 20)),
+        (np.zeros((1, 4, 7), dtype=np.int32), (2, 1, 6, 8), (20, 20)),
+        (np.zeros((4, 8), dtype=np.int32), (2, 1, 6, 8), (20, 20)),
+    ):
+      with self.assertRaisesRegex(ValueError, 'Expected 3D nbors'):
+        stitch_elastic.build_target_mesh_fn(
+            bad_nbors,
+            empty_fx,
+            empty_fy,
+            stride=bad_stride,
+            mesh_shape=bad_mesh_shape,
+        )
+
+  def test_build_target_mesh_fn_3d_matches_compute_target_mesh(self):
+    rng = np.random.default_rng(99)
+    n_tiles, zm, hm, wm = 4, 5, 6, 7
+    meshes_3d = rng.normal(0.0, 0.5, size=(3, n_tiles, zm, hm, wm)).astype(
+        np.float32
+    )
+    fx_3d = rng.normal(0.0, 1.5, size=(3, 2, zm - 1, hm - 1, 3)).astype(
+        np.float32
+    )
+    fy_3d = rng.normal(0.0, 1.5, size=(3, 2, zm - 1, 3, wm - 1)).astype(
+        np.float32
+    )
+    fx_3d[:, 0, 0, 0, 0] = np.nan
+    fy_3d[:, 1, 1, 1, 1] = np.nan
+    nbors = np.full((n_tiles, 4, 11), -1, dtype=np.int32)
+    # NeighborInfo order:
+    # [nbor_idx, flow_idx, coarse_offset_ortho, flow_size_ortho,
+    #  flow_size_overlap, fine_off_x, fine_off_y, dim,
+    #  coarse_offset_z, flow_size_z, fine_off_z]
+    # Horizontal seams (dim=0): (0, 1) with +ortho/+z, (2, 3) with -ortho/-z.
+    nbors[1, 0] = [0, 0, 1, hm - 1, 3, -40, 20, 0, 1, zm - 1, 10]
+    nbors[0, 1] = [1, 0, 1, hm - 1, 3, -40, 20, 0, 1, zm - 1, 10]
+    nbors[3, 0] = [2, 1, -1, hm - 1, 3, -40, -20, 0, -1, zm - 1, -10]
+    nbors[2, 1] = [3, 1, -1, hm - 1, 3, -40, -20, 0, -1, zm - 1, -10]
+    # Vertical seams (dim=1): (0, 2) with +ortho/-z, (1, 3) with -ortho/+z.
+    nbors[2, 2] = [0, 0, 1, wm - 1, 3, 20, -60, 1, -1, zm - 1, -10]
+    nbors[0, 3] = [2, 0, 1, wm - 1, 3, 20, -60, 1, -1, zm - 1, -10]
+    nbors[3, 2] = [1, 1, -1, wm - 1, 3, -20, -60, 1, 1, zm - 1, 10]
+    nbors[1, 3] = [3, 1, -1, wm - 1, 3, -20, -60, 1, 1, zm - 1, 10]
+
+    stride_3d = (10.0, 20.0, 20.0)
+    compiled_fn = stitch_elastic.build_target_mesh_fn(
+        nbors, fx_3d, fy_3d, stride=stride_3d, mesh_shape=meshes_3d.shape
+    )
+    got = np.asarray(compiled_fn(jnp.asarray(meshes_3d)))
+    ref = np.transpose(
+        np.asarray(
+            jax.vmap(
+                lambda nb: stitch_elastic.compute_target_mesh(
+                    nb,
+                    jnp.asarray(meshes_3d),
+                    jnp.asarray(fx_3d),
+                    jnp.asarray(fy_3d),
+                    stride=stride_3d,
+                )
+            )(jnp.asarray(nbors))
+        ),
+        (1, 0, 2, 3, 4),
+    )
+    scan_ref = _scan_target_mesh_for_test(
+        nbors,
+        jnp.asarray(meshes_3d),
+        jnp.asarray(fx_3d),
+        jnp.asarray(fy_3d),
+        stride=stride_3d,
+    )
+    self.assertTrue(np.all(np.any(np.isfinite(got), axis=(0, 2, 3, 4))))
+    np.testing.assert_allclose(got, ref, rtol=5e-5, atol=5e-5, equal_nan=True)
+    np.testing.assert_allclose(
+        got, scan_ref, rtol=5e-5, atol=5e-5, equal_nan=True
+    )
+    with jax.enable_x64():
+      got_3d_f64 = np.asarray(
+          compiled_fn(jnp.asarray(meshes_3d, dtype=jnp.float64) + 1e7)
+      )
+      self.assertEqual(got_3d_f64.dtype, np.float64)
+      finite_3d = np.isfinite(got)
+      np.testing.assert_allclose(
+          got_3d_f64[finite_3d] - 1e7, got[finite_3d], rtol=1e-5, atol=1e-4
+      )
 
   def test_compute_flow_map_2d_and_3d_max_shift(self):
     rng = np.random.default_rng(101)
