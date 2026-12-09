@@ -1363,6 +1363,239 @@ class MeshTest(absltest.TestCase):
           max_shift=(16,),
       )
 
+  def test_solve_mesh_linear_and_z_block_alignment(self):
+    hm, wm = 24, 28
+    yy, xx = np.mgrid[:hm, :wm].astype(np.float32)
+    prev = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    prev[0, 0] = 3.0 * np.sin(xx / 6.0) + 1.5
+    prev[1, 0] = -2.5 * np.cos(yy / 5.0) - 1.0
+    prev[:, 0, 10:13, 12:15] = np.nan  # missing flow hole
+
+    x0 = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    x0[:, 0, 0:2, 0:2] = np.nan  # masked tissue corner
+
+    cfg = mesh.IntegrationConfig(
+        dt=0.001,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(40, 40),
+        num_iters=200,
+        max_iters=4000,
+        stop_v_max=1e-3,
+        fire=True,
+    )
+    x_lin, stats_lin = mesh.solve_mesh_linear(x0, prev, cfg, tol=1e-5)
+    x_fire, _, _ = mesh.relax_mesh(x0, prev, cfg)
+    x_lin_np = np.asarray(x_lin)
+    x_fire_np = np.asarray(x_fire)
+
+    # Masked corner remains NaN; missing-flow hole is smoothly interpolated.
+    self.assertTrue(np.all(np.isnan(x_lin_np[:, 0, 0:2, 0:2])))
+    self.assertTrue(np.all(np.isfinite(x_lin_np[:, 0, 10:13, 12:15])))
+    self.assertLess(stats_lin['rel_res'], 1e-4)
+    valid = np.isfinite(x_lin_np) & np.isfinite(x_fire_np)
+    np.testing.assert_allclose(x_lin_np[valid], x_fire_np[valid], atol=0.15)
+
+    # Z-block alignment accumulates smooth section-to-section drift accurately.
+    n_z = 5
+    flows = np.zeros((2, n_z, hm, wm), dtype=np.float32)
+    flows[0, 1:] = 2.0
+    flows[1, 1:] = -1.5
+    meshes_lin, z_stats = mesh.relax_mesh_z_block(
+        flows, cfg, solver='linear', tol=1e-5
+    )
+    self.assertEqual(meshes_lin.shape, (2, n_z, hm, wm))
+    self.assertEqual(z_stats['num_sections'], float(n_z))
+    for z in range(n_z):
+      np.testing.assert_allclose(meshes_lin[0, z], 2.0 * z, atol=0.05)
+      np.testing.assert_allclose(meshes_lin[1, z], -1.5 * z, atol=0.05)
+
+    # Multi-Z flow (channel 2 = delta_z) aligns across mixed delta_z within one
+    # section (left half delta_z=1, right half delta_z=2).
+    flows_mz = np.zeros((3, n_z, hm, wm), dtype=np.float32)
+    flows_mz[0, 1:] = 2.0
+    flows_mz[1, 1:] = -1.5
+    flows_mz[2, 1:] = 1.0
+    # Section z=3: left half references z=2 (dz=1), right half references z=1
+    # (dz=2).
+    flows_mz[0, 3, :, wm // 2 :] = 4.0
+    flows_mz[1, 3, :, wm // 2 :] = -3.0
+    flows_mz[2, 3, :, wm // 2 :] = 2.0
+    meshes_mz, _ = mesh.relax_mesh_z_block(
+        flows_mz, cfg, solver='linear', tol=1e-5
+    )
+    np.testing.assert_allclose(meshes_mz[0, 3], 6.0, atol=0.1)
+    np.testing.assert_allclose(meshes_mz[1, 3], -4.5, atol=0.1)
+
+  def test_solve_mesh_linear_polish_anisotropic_and_validation(self):
+    # 1. Adaptive-cap FIRE polish (start_cap < final_cap) refines rather than
+    #    degrading the converged PCG equilibrium.
+    hm, wm = 12, 12
+    yy, xx = np.mgrid[:hm, :wm].astype(np.float32)
+    prev = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    prev[0, 0] = 20.0 * np.sin(xx / 3.0)
+    prev[1, 0] = -15.0 * np.cos(yy / 3.0)
+    x0 = np.zeros_like(prev)
+
+    adaptive_cfg = mesh.IntegrationConfig(
+        dt=0.001,
+        gamma=0.0,
+        k0=0.01,
+        k=0.1,
+        stride=(40, 40),
+        num_iters=100,
+        max_iters=4000,
+        stop_v_max=1e-4,
+        start_cap=0.01,
+        final_cap=10.0,
+        cap_scale=1.1,
+        cap_upscale_every=100,
+        fire=True,
+    )
+    # Reference nonlinear equilibrium (uncapped from step 0 so it converges).
+    ref_cfg = dataclasses.replace(
+        adaptive_cfg, dt=0.01, start_cap=10.0, max_iters=4000
+    )
+    x_ref, _, _ = mesh.relax_mesh(x0, prev, ref_cfg)
+    x_pcg, _ = mesh.solve_mesh_linear(x0, prev, adaptive_cfg, tol=1e-5)
+    x_pol, st_pol = mesh.solve_mesh_linear(
+        x0, prev, adaptive_cfg, tol=1e-5, polish_fire_iters=200
+    )
+    err_pcg = float(np.max(np.abs(np.asarray(x_pcg) - np.asarray(x_ref))))
+    err_pol = float(np.max(np.abs(np.asarray(x_pol) - np.asarray(x_ref))))
+    self.assertGreater(st_pol['fire_steps'], 0.0)
+    self.assertLess(err_pol, err_pcg)
+    self.assertLess(err_pol, 0.2)
+
+    # 2. Anisotropic stride matches nonlinear FIRE relaxation.
+    aniso_cfg = dataclasses.replace(ref_cfg, stride=(40, 20))
+    prev_small = 0.2 * prev
+    x_aniso_lin, _ = mesh.solve_mesh_linear(x0, prev_small, aniso_cfg, tol=1e-5)
+    x_aniso_fire, _, _ = mesh.relax_mesh(x0, prev_small, aniso_cfg)
+    np.testing.assert_allclose(
+        np.asarray(x_aniso_lin), np.asarray(x_aniso_fire), atol=0.1
+    )
+
+    # 3. Shape mismatch raises ValueError; empty spatial dims return cleanly.
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(
+          x0, np.zeros((2, 1, 1, 1), dtype=np.float32), adaptive_cfg
+      )
+    empty_x = np.zeros((2, 1, 0, 8), dtype=np.float32)
+    out_empty, st_empty = mesh.solve_mesh_linear(empty_x, empty_x, adaptive_cfg)
+    self.assertEqual(out_empty.shape, (2, 1, 0, 8))
+    self.assertEqual(st_empty['cg_iters'], 0.0)
+
+  def test_relax_mesh_z_block_jax_return_border_and_edge_cases(self):
+    cfg = mesh.IntegrationConfig(
+        dt=0.001,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(40, 40),
+        num_iters=50,
+        max_iters=200,
+        stop_v_max=1e-3,
+        fire=True,
+    )
+    hm, wm = 8, 10
+    flows_1z = np.zeros((2, 3, hm, wm), dtype=np.float32)
+    flows_1z[0, 1:] = 2.0
+    flows_mz = np.zeros((3, 3, hm, wm), dtype=np.float32)
+    flows_mz[0, 1:] = 2.0
+    flows_mz[2, 1:] = 1.0
+
+    # return_jax_array=True is honored on every code path, and mean_cg_iters is
+    # omitted only on the fused single-Z linear fast path (n_z >= 2, no polish).
+    for flows_in, kwargs, expect_cg_key in (
+        (flows_1z, dict(solver='linear'), False),
+        (flows_mz, dict(solver='linear'), True),
+        (flows_1z, dict(solver='linear', polish_fire_iters=20), True),
+        (flows_1z, dict(solver='multiscale'), True),
+        (flows_1z, dict(solver='fire'), True),
+        (flows_1z[:, :1], dict(solver='linear'), True),
+        (flows_1z[:, :0], dict(solver='linear'), True),
+    ):
+      out_dev, stats_dev = mesh.relax_mesh_z_block(
+          flows_in, cfg, return_jax_array=True, **kwargs
+      )
+      self.assertIsInstance(out_dev, jax.Array)
+      self.assertEqual(out_dev.shape, (2, flows_in.shape[1], hm, wm))
+      self.assertIn('num_sections', stats_dev)
+      self.assertIn('mean_fire_steps', stats_dev)
+      if expect_cg_key:
+        self.assertIn('mean_cg_iters', stats_dev)
+      else:
+        self.assertNotIn('mean_cg_iters', stats_dev)
+
+    # Irregular node masking propagates without NaN corruption and actually
+    # changes z=2 relaxation compared to unmasked propagation.
+    flows_irreg = np.zeros((2, 3, hm, wm), dtype=np.float32)
+    flows_irreg[0, 1, :, 5:] = 80.0  # strong stretch along seam
+    out_irreg, _ = mesh.relax_mesh_z_block(
+        flows_irreg, cfg, solver='linear', mesh_min_frac=0.5
+    )
+    out_unmasked, _ = mesh.relax_mesh_z_block(
+        flows_irreg, cfg, solver='linear', mesh_min_frac=None
+    )
+    self.assertTrue(np.all(np.isfinite(out_irreg)))
+    self.assertGreater(
+        float(np.max(np.abs(out_irreg[:, 2] - out_unmasked[:, 2]))), 1e-2
+    )
+
+    # Zero-flow right/bottom borders, 1xN grids, and 3D init_mesh [2, H, W].
+    flows_1d = np.zeros((2, 3, 1, 5), dtype=np.float32)
+    flows_1d[1, 1:] = 0.0
+    flows_1d[0, 1:] = 0.0
+    init_1d = np.full((2, 1, 1, 5), 10.0, dtype=np.float32)
+    out_1d, _ = mesh.relax_mesh_z_block(
+        flows_1d, cfg, init_mesh=init_1d, solver='linear', tol=1e-5
+    )
+    out_1d_3d_init, _ = mesh.relax_mesh_z_block(
+        flows_1d, cfg, init_mesh=init_1d[:, 0], solver='linear', tol=1e-5
+    )
+    np.testing.assert_allclose(out_1d[:, 2], 10.0, atol=1e-3)
+    np.testing.assert_allclose(out_1d_3d_init, out_1d, atol=1e-5)
+
+    # All-NaN flow / out-of-range delta_z sections skip relaxation and preserve
+    # accumulated elastic deformation on both fused and fallback paths.
+    xx = np.broadcast_to(
+        np.arange(wm, dtype=np.float32)[None, :], (hm, wm)
+    )
+    flows_gap = np.zeros((2, 4, hm, wm), dtype=np.float32)
+    flows_gap[0, 1] = 15.0 * np.sin(xx / 2.0)
+    flows_gap[:, 2] = np.nan
+    flows_gap[0, 3] = 2.0
+    out_gap, _ = mesh.relax_mesh_z_block(
+        flows_gap, cfg, solver='linear', tol=1e-5
+    )
+    out_no_gap, _ = mesh.relax_mesh_z_block(
+        flows_gap[:, [0, 1, 3]], cfg, solver='linear', tol=1e-5
+    )
+    np.testing.assert_array_equal(out_gap[:, 2], out_gap[:, 1])
+    self.assertGreater(float(np.ptp(out_gap[0, 2])), 1.0)
+    np.testing.assert_allclose(out_gap[:, 3], out_no_gap[:, 2], atol=1e-5)
+
+    flows_mz_gap = np.zeros((3, 3, hm, wm), dtype=np.float32)
+    flows_mz_gap[0, 1] = 15.0 * np.sin(xx / 2.0)
+    flows_mz_gap[2, 1] = 1.0
+    flows_mz_gap[2, 2] = 99.0  # out-of-range delta_z -> all-NaN ref_z
+    out_mz_gap, _ = mesh.relax_mesh_z_block(
+        flows_mz_gap, cfg, solver='linear', tol=1e-5
+    )
+    np.testing.assert_array_equal(out_mz_gap[:, 2], out_mz_gap[:, 1])
+
+    out_fire_gap, _ = mesh.relax_mesh_z_block(
+        flows_gap[:, :3], cfg, solver='fire'
+    )
+    np.testing.assert_array_equal(out_fire_gap[:, 2], out_fire_gap[:, 1])
+
+    # Invalid solver raises ValueError even when n_z <= 1.
+    for nz_bad in (0, 1, 2):
+      with self.assertRaises(ValueError):
+        mesh.relax_mesh_z_block(flows_1z[:, :nz_bad], cfg, solver='linera')
+
 
 if __name__ == '__main__':
   absltest.main()

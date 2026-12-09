@@ -81,6 +81,8 @@ class BadSectionRange(dataclasses_json.DataClassJsonMixin):
 class MeshOptions(dataclasses_json.DataClassJsonMixin):
   init_state: MeshInitState = MeshInitState.ZEROS
   irregular_mask_radius: int | None = None
+  solver: str = 'fire'
+  linear_polish_iters: int = 0
 
 
 # Describes the optimization settings to apply to the first complete
@@ -463,8 +465,35 @@ class RelaxMesh(subvolume_processor.SubvolumeProcessor):
 
     logging.info('Starting mesh relaxation with: %r', config)
 
-    x, e_kin, num_steps = mesh_lib.relax_mesh(x, prev, integration_config)  # pyrefly: ignore[bad-argument-type, bad-assignment]
-    x = np.array(x)
+    solver = config.options.solver if config.options is not None else 'fire'
+    if solver == 'linear':
+      polish_iters = (
+          config.options.linear_polish_iters
+          if config.options is not None
+          else 0
+      )
+      x_dev, stats = mesh_lib.solve_mesh_linear(
+          x,
+          prev,
+          integration_config,
+          polish_fire_iters=polish_iters,
+      )
+      x = np.array(x_dev)
+      e_kin = [float(stats['rel_res'])]
+      num_steps = int(stats['cg_iters'] + stats['fire_steps'])
+    elif solver == 'multiscale':
+      x_dev, e_kin, num_steps = mesh_lib.relax_mesh_multiscale(
+          x, prev, integration_config
+      )
+      x = np.array(x_dev)
+    elif solver == 'fire':
+      x_dev, e_kin, num_steps = mesh_lib.relax_mesh(x, prev, integration_config)
+      x = np.array(x_dev)
+    else:
+      raise ValueError(
+          f'Unknown solver {solver!r}. Expected "fire", "multiscale", or'
+          ' "linear".'
+      )
     orig_x = x.copy()
 
     masked = map_utils.mask_irregular(

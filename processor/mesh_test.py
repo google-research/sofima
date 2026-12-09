@@ -79,6 +79,51 @@ class RelaxMeshProcessorTest(absltest.TestCase):
     np.testing.assert_allclose(out[0], 3.0)
     np.testing.assert_allclose(out[1], -4.0)
 
+  def test_relax_mesh_solver_dispatch_and_validation(self):
+    hm, wm = 8, 8
+    x0 = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    prev = np.full((2, 1, hm, wm), 2.0, dtype=np.float32)
+
+    for opts in (
+        None,
+        mesh_proc.MeshOptions(solver='fire'),
+        mesh_proc.MeshOptions(solver='multiscale'),
+        mesh_proc.MeshOptions(solver='linear', linear_polish_iters=0),
+        mesh_proc.MeshOptions(solver='linear', linear_polish_iters=20),
+    ):
+      with self.subTest(options=opts):
+        cfg = _make_config(self.create_tempdir().full_path, options=opts)
+        icfg = mesh_lib.IntegrationConfig(
+            dt=0.01,
+            gamma=0.0,
+            k0=0.1,
+            k=0.1,
+            stride=(40.0, 40.0),
+            num_iters=100,
+            max_iters=2000,
+            stop_v_max=0.005,
+        )
+        proc = mesh_proc.RelaxMesh(cfg)
+        out, e_kin, num_steps, status = proc.relax_mesh(
+            x0.copy(), prev.copy(), icfg, mask=None
+        )
+        self.assertEqual(out.shape, (2, 1, hm, wm))
+        self.assertTrue(np.all(np.isfinite(out)))
+        self.assertNotEmpty(e_kin)
+        self.assertGreaterEqual(num_steps, 0)
+        self.assertEqual(status, mesh_proc.SolutionStatus.REGULAR)
+        np.testing.assert_allclose(out, 2.0, atol=0.2)
+
+    bad_cfg = _make_config(
+        self.create_tempdir().full_path,
+        options=mesh_proc.MeshOptions(solver='linera'),
+    )
+    bad_proc = mesh_proc.RelaxMesh(bad_cfg)
+    with self.assertRaises(ValueError):
+      bad_proc.relax_mesh(
+          x0.copy(), prev.copy(), bad_cfg.integration_config, mask=None
+      )
+
 
 if __name__ == '__main__':
   absltest.main()
