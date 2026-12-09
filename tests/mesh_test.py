@@ -16,6 +16,8 @@
 """Tests for mesh."""
 
 import dataclasses
+import functools
+from typing import Any
 from unittest import mock
 import weakref
 
@@ -1595,6 +1597,224 @@ class MeshTest(absltest.TestCase):
     for nz_bad in (0, 1, 2):
       with self.assertRaises(ValueError):
         mesh.relax_mesh_z_block(flows_1z[:, :nz_bad], cfg, solver='linera')
+
+  def test_solve_mesh_linear_3d_jacobian_and_relaxation(self):
+    # 1. Exact Jacobian & diagonal parity with elastic_mesh_3d at x = 0 on
+    #    anisotropic 3D stride.
+    rng = np.random.default_rng(7)
+    stride_xyz = (40.0, 25.0, 14.0)
+    k = 0.15
+    u = jnp.asarray(rng.normal(0.0, 1.0, size=(3, 4, 5, 6)), dtype=jnp.float32)
+    zeros = jnp.zeros_like(u)
+    _, jvp_f = jax.jvp(
+        lambda x_in: mesh.elastic_mesh_3d(x_in, k, stride_xyz), (zeros,), (u,)
+    )
+    node_valid = jnp.ones((4, 5, 6), dtype=jnp.bool_)
+    ku = mesh._linear_elastic_3d_matvec(  # pylint: disable=protected-access
+        u,
+        node_valid,
+        jnp.float32(k),
+        jnp.asarray(stride_xyz, dtype=jnp.float32),
+        mesh.MESH_LINK_DIRECTIONS,
+    )
+    np.testing.assert_allclose(np.asarray(ku), -np.asarray(jvp_f), atol=1e-5)
+
+    diag = mesh._linear_elastic_3d_diag(  # pylint: disable=protected-access
+        node_valid,
+        jnp.float32(k),
+        jnp.asarray(stride_xyz, dtype=jnp.float32),
+        mesh.MESH_LINK_DIRECTIONS,
+    )
+    for ch, z, y, x in ((0, 0, 0, 0), (1, 2, 2, 3), (2, 3, 4, 5)):
+      e_basis = jnp.zeros_like(u).at[ch, z, y, x].set(1.0)
+      col = mesh._linear_elastic_3d_matvec(  # pylint: disable=protected-access
+          e_basis,
+          node_valid,
+          jnp.float32(k),
+          jnp.asarray(stride_xyz, dtype=jnp.float32),
+          mesh.MESH_LINK_DIRECTIONS,
+      )
+      self.assertAlmostEqual(
+          float(diag[ch, z, y, x]), float(col[ch, z, y, x]), places=5
+      )
+
+    # 2. 3D solve_mesh_linear matches nonlinear 3D relax_mesh with NaN mask and
+    #    missing-flow hole, plus adaptive-cap FIRE polish.
+    sz, sy, sx = 6, 8, 8
+    zz, yy, xx = np.mgrid[:sz, :sy, :sx].astype(np.float32)
+    prev = np.zeros((3, sz, sy, sx), dtype=np.float32)
+    prev[0] = 2.5 * np.sin(xx / 3.0) + 1.0 * np.cos(zz / 2.0)
+    prev[1] = -2.0 * np.cos(yy / 3.0) + 0.5 * np.sin(zz / 2.0)
+    prev[2] = 1.5 * np.sin((xx + yy) / 4.0) - 0.8
+    prev[:, 2:4, 3:5, 3:5] = np.nan  # missing flow hole
+
+    x0 = np.zeros((3, sz, sy, sx), dtype=np.float32)
+    x0[:, 0:2, 0:2, 0:2] = np.nan  # masked tissue corner
+
+    cfg_3d = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(40.0, 30.0, 16.0),
+        num_iters=100,
+        max_iters=3000,
+        stop_v_max=1e-4,
+        start_cap=0.01,
+        final_cap=10.0,
+        cap_scale=1.1,
+        cap_upscale_every=100,
+        fire=True,
+    )
+    ref_cfg_3d = dataclasses.replace(cfg_3d, start_cap=10.0)
+    x_fire_3d, _, _ = mesh.relax_mesh(
+        x0, prev, ref_cfg_3d, mesh_force=mesh.elastic_mesh_3d
+    )
+    x_lin_3d, st_lin = mesh.solve_mesh_linear(x0, prev, cfg_3d, tol=1e-5)
+    x_pol_3d, st_pol = mesh.solve_mesh_linear(
+        x0, prev, cfg_3d, tol=1e-5, polish_fire_iters=200
+    )
+
+    x_lin_np = np.asarray(x_lin_3d)
+    x_pol_np = np.asarray(x_pol_3d)
+    x_fire_np = np.asarray(x_fire_3d)
+    self.assertTrue(np.all(np.isnan(x_lin_np[:, 0:2, 0:2, 0:2])))
+    self.assertTrue(np.all(np.isfinite(x_lin_np[:, 2:4, 3:5, 3:5])))
+    self.assertLess(st_lin['rel_res'], 1e-4)
+    self.assertGreater(st_pol['fire_steps'], 0.0)
+
+    valid = np.isfinite(x_lin_np) & np.isfinite(x_fire_np)
+    np.testing.assert_allclose(x_lin_np[valid], x_fire_np[valid], atol=0.15)
+    np.testing.assert_allclose(x_pol_np[valid], x_fire_np[valid], atol=0.05)
+
+  def test_solve_mesh_linear_3d_batched_planar_and_validation(self):
+    # 1. Planar 3D (Z=1, default 26-neighbor links skipping dz!=0) matches 2D.
+    rng = np.random.default_rng(11)
+    prev_2d = rng.normal(0.0, 2.0, size=(2, 1, 8, 8)).astype(np.float32)
+    x0_2d = np.zeros_like(prev_2d)
+    cfg_2d = mesh.IntegrationConfig(
+        dt=0.01,
+        gamma=0.0,
+        k0=0.05,
+        k=0.1,
+        stride=(40.0, 40.0),
+        num_iters=100,
+        max_iters=500,
+        stop_v_max=1e-4,
+    )
+    x_2d, _ = mesh.solve_mesh_linear(x0_2d, prev_2d, cfg_2d, tol=1e-6)
+
+    prev_3d = np.concatenate(
+        [prev_2d, np.zeros((1, 1, 8, 8), dtype=np.float32)], axis=0
+    )
+    x0_3d = np.zeros_like(prev_3d)
+    cfg_3d = dataclasses.replace(cfg_2d, stride=(40.0, 40.0, 14.0))
+    x_3d, _ = mesh.solve_mesh_linear(x0_3d, prev_3d, cfg_3d, tol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(x_3d[:2]), np.asarray(x_2d), atol=1e-4
+    )
+    np.testing.assert_allclose(np.asarray(x_3d[2]), 0.0, atol=1e-6)
+
+    # 2. Batched 5D [3, B, Z, Y, X] matches per-item unbatched solve.
+    prev_b = rng.normal(0.0, 1.5, size=(3, 2, 4, 5, 5)).astype(np.float32)
+    x0_b = np.zeros_like(prev_b)
+    x_b, _ = mesh.solve_mesh_linear(x0_b, prev_b, cfg_3d, tol=1e-5)
+    for b in range(2):
+      x_single, _ = mesh.solve_mesh_linear(
+          x0_b[:, b], prev_b[:, b], cfg_3d, tol=1e-5
+      )
+      np.testing.assert_allclose(
+          np.asarray(x_b[:, b]), np.asarray(x_single), atol=1e-4
+      )
+
+    # 3. Custom links + FIRE polish matches relax_mesh and reuses JIT cache.
+    custom_links = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    prev_c = rng.normal(0.0, 1.5, size=(3, 4, 5, 5)).astype(np.float32)
+    x0_c = np.zeros_like(prev_c)
+    cfg_3d_fire = dataclasses.replace(cfg_3d, fire=True, max_iters=2000)
+    x_ref_c, _, _ = mesh.relax_mesh(
+        x0_c,
+        prev_c,
+        cfg_3d_fire,
+        mesh_force=functools.partial(mesh.elastic_mesh_3d, links=custom_links),
+    )
+    x_pol_c1, st_c1 = mesh.solve_mesh_linear(
+        x0_c,
+        prev_c,
+        cfg_3d_fire,
+        tol=1e-5,
+        polish_fire_iters=200,
+        links=custom_links,
+    )
+    cache_after_first = mesh._relax_mesh_jit._cache_size()  # pylint: disable=protected-access
+    x_pol_c2, _ = mesh.solve_mesh_linear(
+        x0_c,
+        prev_c * 0.5,
+        cfg_3d_fire,
+        tol=1e-5,
+        polish_fire_iters=200,
+        links=list(custom_links),
+    )
+    self.assertEqual(
+        mesh._relax_mesh_jit._cache_size(),  # pylint: disable=protected-access
+        cache_after_first,
+    )
+    self.assertGreater(st_c1['fire_steps'], 0.0)
+    np.testing.assert_allclose(
+        np.asarray(x_pol_c1), np.asarray(x_ref_c), atol=0.05
+    )
+    self.assertTrue(np.all(np.isfinite(np.asarray(x_pol_c2))))
+
+    # 4. Empty dim and validation errors.
+    empty_3d = np.zeros((3, 0, 4, 4), dtype=np.float32)
+    out_empty, st_empty = mesh.solve_mesh_linear(empty_3d, empty_3d, cfg_3d)
+    self.assertEqual(out_empty.shape, (3, 0, 4, 4))
+    self.assertEqual(st_empty['cg_iters'], 0.0)
+
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(x0_2d, prev_2d, cfg_3d)  # 3D stride on 2D mesh
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(
+          x0_2d,
+          prev_2d,
+          dataclasses.replace(cfg_2d, stride=(40.0, float('nan'))),
+      )
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(
+          x0_2d,
+          prev_2d,
+          dataclasses.replace(cfg_2d, stride=(float('inf'), 40.0)),
+      )
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(x0_3d, prev_3d, cfg_2d)  # 2D stride on 3D mesh
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(
+          x0_3d, prev_3d, dataclasses.replace(cfg_3d, stride=(40.0, 0.0, 14.0))
+      )
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(
+          x0_3d,
+          prev_3d,
+          dataclasses.replace(cfg_3d, stride=(40.0, float('nan'), 14.0)),
+      )
+    with self.assertRaises(ValueError):
+      mesh.solve_mesh_linear(
+          x0_3d,
+          prev_3d,
+          dataclasses.replace(cfg_3d, stride=(40.0, 40.0, float('inf'))),
+      )
+    bad_links_cases: tuple[Any, ...] = (
+        (),
+        ((0, 0, 0),),
+        ((2, 0, 0),),
+        ((1, 0),),
+        ((1, 0, 0, 1),),
+        ((0.5, 1.0, 0.0),),
+        ((True, 0, 0),),
+    )
+    for bad_links in bad_links_cases:
+      with self.assertRaises(ValueError):
+        mesh.solve_mesh_linear(x0_3d, prev_3d, cfg_3d, links=bad_links)
 
 
 if __name__ == '__main__':

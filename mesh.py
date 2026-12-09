@@ -1059,24 +1059,138 @@ def _linear_inplane_diag(
   return jnp.stack([diag_x, diag_y], axis=0)
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=('stride_xy', 'max_iters'),
-)
-def _solve_mesh_linear_2d_jit(
+def _link_slices_and_pads(
+    direction: tuple[int, int, int],
+    n_batch: int,
+) -> tuple[
+    tuple[slice, ...],
+    tuple[slice, ...],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+]:
+  """Builds spatial slices and pad specs for a 3D XYZ link direction."""
+  sel1: list[slice] = [slice(None)] * n_batch
+  sel2: list[slice] = [slice(None)] * n_batch
+  pad_pos: list[tuple[int, int]] = [(0, 0)] * n_batch
+  pad_neg: list[tuple[int, int]] = [(0, 0)] * n_batch
+  for d in direction[::-1]:  # zyx
+    if d == -1:
+      sel1.append(slice(None, -1))
+      sel2.append(slice(1, None))
+      pad_pos.append((0, 1))
+      pad_neg.append((1, 0))
+    elif d == 1:
+      sel1.append(slice(1, None))
+      sel2.append(slice(None, -1))
+      pad_pos.append((1, 0))
+      pad_neg.append((0, 1))
+    else:
+      sel1.append(slice(None))
+      sel2.append(slice(None))
+      pad_pos.append((0, 0))
+      pad_neg.append((0, 0))
+  return tuple(sel1), tuple(sel2), pad_pos, pad_neg
+
+
+def _linear_elastic_3d_matvec(
+    u: jax.Array,
+    node_valid: jax.Array,
+    k: jax.Array,
+    stride_xyz: jax.Array,
+    links: tuple[tuple[int, int, int], ...],
+) -> jax.Array:
+  """Applies linearized Hookean 3D stiffness `K @ u` on `[3, ..., Z, Y, X]`."""
+  n_batch = node_valid.ndim - 3
+  out_x = jnp.zeros_like(u[0])
+  out_y = jnp.zeros_like(u[1])
+  out_z = jnp.zeros_like(u[2])
+  sx = stride_xyz[0]
+
+  for direction in links:
+    if any(
+        d != 0 and node_valid.shape[n_batch + ax] <= 1
+        for ax, d in enumerate(direction[::-1])
+    ):
+      continue
+    s1, s2, pad_pos, pad_neg = _link_slices_and_pads(direction, n_batch)
+    l0_vec = stride_xyz * jnp.asarray(direction, dtype=jnp.float32)
+    l0 = jnp.linalg.norm(l0_vec)
+    e = l0_vec / jnp.maximum(l0, 1e-8)
+    k_eff = k * (sx / jnp.maximum(l0, 1e-8))
+    v_link = (node_valid[s1] & node_valid[s2]).astype(jnp.float32)
+
+    proj = jnp.zeros_like(v_link)
+    if direction[0] != 0:
+      proj = proj + e[0] * (u[0][s1] - u[0][s2])
+    if direction[1] != 0:
+      proj = proj + e[1] * (u[1][s1] - u[1][s2])
+    if direction[2] != 0:
+      proj = proj + e[2] * (u[2][s1] - u[2][s2])
+    scale = k_eff * v_link * proj
+
+    if direction[0] != 0:
+      fx = e[0] * scale
+      out_x = out_x + jnp.pad(fx, pad_pos) - jnp.pad(fx, pad_neg)
+    if direction[1] != 0:
+      fy = e[1] * scale
+      out_y = out_y + jnp.pad(fy, pad_pos) - jnp.pad(fy, pad_neg)
+    if direction[2] != 0:
+      fz = e[2] * scale
+      out_z = out_z + jnp.pad(fz, pad_pos) - jnp.pad(fz, pad_neg)
+
+  return jnp.stack([out_x, out_y, out_z], axis=0)
+
+
+def _linear_elastic_3d_diag(
+    node_valid: jax.Array,
+    k: jax.Array,
+    stride_xyz: jax.Array,
+    links: tuple[tuple[int, int, int], ...],
+) -> jax.Array:
+  """Computes exact diagonal of `_linear_elastic_3d_matvec` `[3, ..., Z, Y, X]`."""
+  n_batch = node_valid.ndim - 3
+  diag_x = jnp.zeros(node_valid.shape, dtype=jnp.float32)
+  diag_y = jnp.zeros(node_valid.shape, dtype=jnp.float32)
+  diag_z = jnp.zeros(node_valid.shape, dtype=jnp.float32)
+  sx = stride_xyz[0]
+
+  for direction in links:
+    if any(
+        d != 0 and node_valid.shape[n_batch + ax] <= 1
+        for ax, d in enumerate(direction[::-1])
+    ):
+      continue
+    s1, s2, pad_pos, pad_neg = _link_slices_and_pads(direction, n_batch)
+    l0_vec = stride_xyz * jnp.asarray(direction, dtype=jnp.float32)
+    l0 = jnp.linalg.norm(l0_vec)
+    e = l0_vec / jnp.maximum(l0, 1e-8)
+    k_eff = k * (sx / jnp.maximum(l0, 1e-8))
+    v_link = (node_valid[s1] & node_valid[s2]).astype(jnp.float32)
+    deg = jnp.pad(v_link, pad_pos) + jnp.pad(v_link, pad_neg)
+
+    if direction[0] != 0:
+      diag_x = diag_x + (k_eff * e[0] * e[0]) * deg
+    if direction[1] != 0:
+      diag_y = diag_y + (k_eff * e[1] * e[1]) * deg
+    if direction[2] != 0:
+      diag_z = diag_z + (k_eff * e[2] * e[2]) * deg
+
+  return jnp.stack([diag_x, diag_y, diag_z], axis=0)
+
+
+def _run_jacobi_pcg(
     x0: jax.Array,
     prev: jax.Array,
-    k: jax.Array,
     k0: jax.Array,
     anchor_weight: jax.Array,
     tol: jax.Array,
-    *,
-    stride_xy: tuple[float, float],
     max_iters: int,
+    k_matvec_fn: Any,
+    k_diag: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Matrix-free Jacobi-PCG solver for 2D regular-grid elastic alignment."""
-  node_valid = jnp.isfinite(x0[0]) & jnp.isfinite(x0[1])
-  data_valid = node_valid & jnp.isfinite(prev[0]) & jnp.isfinite(prev[1])
+  """Runs matrix-free Jacobi-PCG in delta form for 2D or 3D spring meshes."""
+  node_valid = jnp.all(jnp.isfinite(x0), axis=0)
+  data_valid = node_valid & jnp.all(jnp.isfinite(prev), axis=0)
   nv_f = node_valid[None, ...].astype(jnp.float32)
   dv_f = data_valid[None, ...].astype(jnp.float32)
 
@@ -1086,14 +1200,10 @@ def _solve_mesh_linear_2d_jit(
   # Solve in delta form A @ du = b - A @ x0 for numerical precision.
   def _matvec(u: jax.Array) -> jax.Array:
     u_m = u * nv_f
-    ku = _linear_inplane_matvec(u_m, node_valid, k, stride_xy)  # pyrefly: ignore[bad-argument-type]
+    ku = k_matvec_fn(u_m, node_valid)
     return (ku + (k0 * dv_f + anchor_weight * nv_f) * u_m) * nv_f
 
-  diag = (
-      _linear_inplane_diag(node_valid, k, stride_xy)  # pyrefly: ignore[bad-argument-type]
-      + k0 * dv_f
-      + anchor_weight * nv_f
-  )
+  diag = k_diag + k0 * dv_f + anchor_weight * nv_f
   diag_inv = jnp.where(nv_f > 0.0, 1.0 / jnp.maximum(diag, 1e-8), 0.0)
 
   rhs = (k0 * dv_f * prev_clean + anchor_weight * nv_f * x0_clean) * nv_f
@@ -1139,6 +1249,77 @@ def _solve_mesh_linear_2d_jit(
   return x_sol, n_it, rel_res
 
 
+@functools.partial(
+    jax.jit,
+    static_argnames=('stride_xy', 'max_iters'),
+)
+def _solve_mesh_linear_2d_jit(
+    x0: jax.Array,
+    prev: jax.Array,
+    k: jax.Array,
+    k0: jax.Array,
+    anchor_weight: jax.Array,
+    tol: jax.Array,
+    *,
+    stride_xy: tuple[float, float],
+    max_iters: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Matrix-free Jacobi-PCG solver for 2D regular-grid elastic alignment."""
+  node_valid = jnp.all(jnp.isfinite(x0), axis=0)
+  k_diag = _linear_inplane_diag(node_valid, k, stride_xy)  # pyrefly: ignore[bad-argument-type]
+  return _run_jacobi_pcg(
+      x0,
+      prev,
+      k0,
+      anchor_weight,
+      tol,
+      max_iters,
+      lambda u_m, nv: _linear_inplane_matvec(u_m, nv, k, stride_xy),  # pyrefly: ignore[bad-argument-type]
+      k_diag,
+  )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=('max_iters', 'links'),
+)
+def _solve_mesh_linear_3d_jit(
+    x0: jax.Array,
+    prev: jax.Array,
+    k: jax.Array,
+    k0: jax.Array,
+    anchor_weight: jax.Array,
+    tol: jax.Array,
+    stride_xyz: jax.Array,
+    *,
+    max_iters: int,
+    links: tuple[tuple[int, int, int], ...],
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Matrix-free Jacobi-PCG solver for 3D regular-grid elastic alignment."""
+  node_valid = jnp.all(jnp.isfinite(x0), axis=0)
+  k_diag = _linear_elastic_3d_diag(node_valid, k, stride_xyz, links)
+  return _run_jacobi_pcg(
+      x0,
+      prev,
+      k0,
+      anchor_weight,
+      tol,
+      max_iters,
+      lambda u_m, nv: _linear_elastic_3d_matvec(u_m, nv, k, stride_xyz, links),
+      k_diag,
+  )
+
+
+@functools.lru_cache(maxsize=64)
+def _elastic_mesh_3d_for_links(
+    links: tuple[tuple[int, int, int], ...],
+) -> Any:
+  """Returns a stable mesh_force callable for `links` (avoids JIT misses)."""
+  if links == MESH_LINK_DIRECTIONS:
+    return elastic_mesh_3d
+  return functools.partial(elastic_mesh_3d, links=links)
+
+
 def solve_mesh_linear(
     x: jax.Array | np.ndarray,
     prev: jax.Array | np.ndarray,
@@ -1148,52 +1329,119 @@ def solve_mesh_linear(
     max_iters: int = 500,
     anchor_weight: float | None = None,
     polish_fire_iters: int = 0,
+    links: Sequence[tuple[int, int, int]] = MESH_LINK_DIRECTIONS,
 ) -> tuple[jnp.ndarray, dict[str, float]]:
-  """Solves 2D regular-grid elastic alignment via stencil Jacobi-PCG on JAX.
+  """Solves 2D or 3D regular-grid elastic alignment via stencil Jacobi-PCG.
 
   Uses pure dense stencil shifts (no unstructured scatter-add), running at full
   memory bandwidth on both GPU and TPU while preserving `NaN`-masked nodes.
+  Supports 2D `[2, z, y, x]` in-plane meshes (matching `inplane_force`) and 3D
+  `[3, [batch...], z, y, x]` volumetric meshes (matching `elastic_mesh_3d`).
   Optionally runs short nonlinear FIRE polish steps (`polish_fire_iters > 0`).
 
   Args:
-    x: `[2, z, y, x]` initial mesh positions (`NaN` marks masked nodes)
-    prev: `[2, z, y, x]` inter-section target mesh (`NaN` marks missing flow)
-    config: `IntegrationConfig` providing `k`, `k0`, and `stride`
+    x: `[2, z, y, x]` (2D) or `[3, [batch...], z, y, x]` (3D) initial mesh
+      positions (`NaN` marks masked nodes)
+    prev: target mesh with the same shape as `x` (`NaN` marks missing flow)
+    config: `IntegrationConfig` providing `k`, `k0`, and 2D/3D `stride`
     tol: relative residual stopping tolerance
     max_iters: maximum PCG iterations
     anchor_weight: weak tether toward `x` for unconstrained islands; defaults to
       `1e-5 * min(k, k0)`
     polish_fire_iters: optional nonlinear FIRE polish iterations
+    links: sequence of XYZ link directions in `{-1, 0, 1}^3` for 3D meshes
+      (defaults to `MESH_LINK_DIRECTIONS`; ignored for 2D meshes)
 
   Returns:
-    `(x_solved, stats)` where `x_solved` is a `[2, z, y, x]` float32 JAX array.
+    `(x_solved, stats)` where `x_solved` is a float32 JAX array matching `x`.
   """
   x_arr = jnp.asarray(x, dtype=jnp.float32)
   prev_arr = jnp.asarray(prev, dtype=jnp.float32)
-  if x_arr.ndim != 4 or x_arr.shape[0] != 2:
+  if x_arr.ndim < 4 or x_arr.shape[0] not in (2, 3):
     raise ValueError(
-        f'solve_mesh_linear expects [2, z, y, x] array, got {x_arr.shape}.'
+        'solve_mesh_linear expects [2, z, y, x] (2D) or '
+        f'[3, ..., z, y, x] (3D) array, got {x_arr.shape}.'
+    )
+  dim = x_arr.shape[0]
+  if dim == 2 and x_arr.ndim != 4:
+    raise ValueError(
+        f'2D solve_mesh_linear expects [2, z, y, x] array, got {x_arr.shape}.'
     )
   if prev_arr.shape != x_arr.shape:
     raise ValueError(
         f'prev shape {prev_arr.shape} must match x shape {x_arr.shape}.'
     )
-  if x_arr.shape[1] == 0 or x_arr.shape[2] == 0 or x_arr.shape[3] == 0:
+  if x_arr.size == 0:
     return x_arr, {'cg_iters': 0.0, 'rel_res': 0.0, 'fire_steps': 0.0}
-  stride_xy = (float(config.stride[0]), float(config.stride[1]))
+
   if anchor_weight is None:
     anchor_weight = max(1e-5 * min(float(config.k), float(config.k0)), 1e-8)
 
-  x_sol, n_it, rel_res = _solve_mesh_linear_2d_jit(
-      x_arr,
-      prev_arr,
-      jnp.asarray(float(config.k), dtype=jnp.float32),
-      jnp.asarray(float(config.k0), dtype=jnp.float32),
-      jnp.asarray(float(anchor_weight), dtype=jnp.float32),
-      jnp.asarray(float(tol), dtype=jnp.float32),
-      stride_xy=stride_xy,
-      max_iters=int(max_iters),
-  )
+  if dim == 2:
+    if len(config.stride) != 2:
+      raise ValueError(
+          f'2D stride must have 2 entries, got {config.stride}.'
+      )
+    stride_xy = (float(config.stride[0]), float(config.stride[1]))
+    if any(not math.isfinite(s) or s <= 0.0 for s in stride_xy):
+      raise ValueError(
+          f'stride must be finite and positive, got {stride_xy}.'
+      )
+    x_sol, n_it, rel_res = _solve_mesh_linear_2d_jit(
+        x_arr,
+        prev_arr,
+        jnp.asarray(float(config.k), dtype=jnp.float32),
+        jnp.asarray(float(config.k0), dtype=jnp.float32),
+        jnp.asarray(float(anchor_weight), dtype=jnp.float32),
+        jnp.asarray(float(tol), dtype=jnp.float32),
+        stride_xy=stride_xy,
+        max_iters=int(max_iters),
+    )
+    polish_mesh_force = inplane_force
+  else:
+    if len(config.stride) != 3:
+      raise ValueError(f'3D stride must have 3 entries, got {config.stride}.')
+    stride_xyz = (
+        float(config.stride[0]),
+        float(config.stride[1]),
+        float(config.stride[2]),
+    )
+    if any(not math.isfinite(s) or s <= 0.0 for s in stride_xyz):
+      raise ValueError(
+          f'stride must be finite and positive, got {stride_xyz}.'
+      )
+    links_list: list[tuple[int, int, int]] = []
+    for d in links:
+      if len(d) != 3 or any(
+          isinstance(v, bool) or not isinstance(v, (int, np.integer))
+          for v in d
+      ):
+        raise ValueError(
+            f'Invalid 3D link direction {d}; expected 3 ints in {{-1, 0, 1}}.'
+        )
+      d_t = (int(d[0]), int(d[1]), int(d[2]))
+      if any(abs(v) > 1 for v in d_t) or d_t == (0, 0, 0):
+        raise ValueError(
+            f'Invalid 3D link direction {d_t}; expected non-zero values in'
+            ' {-1, 0, 1}.'
+        )
+      links_list.append(d_t)
+    if not links_list:
+      raise ValueError('links must be non-empty.')
+    links_t = tuple(links_list)
+    x_sol, n_it, rel_res = _solve_mesh_linear_3d_jit(
+        x_arr,
+        prev_arr,
+        jnp.asarray(float(config.k), dtype=jnp.float32),
+        jnp.asarray(float(config.k0), dtype=jnp.float32),
+        jnp.asarray(float(anchor_weight), dtype=jnp.float32),
+        jnp.asarray(float(tol), dtype=jnp.float32),
+        jnp.asarray(stride_xyz, dtype=jnp.float32),
+        max_iters=int(max_iters),
+        links=links_t,
+    )
+    polish_mesh_force = _elastic_mesh_3d_for_links(links_t)
+
   fire_steps = 0
   if polish_fire_iters > 0:
     p_cfg = dataclasses.replace(
@@ -1202,7 +1450,9 @@ def solve_mesh_linear(
         num_iters=min(int(config.num_iters), int(polish_fire_iters)),
         max_iters=int(polish_fire_iters),
     )
-    x_sol, _, fire_steps = relax_mesh(x_sol, prev_arr, p_cfg)
+    x_sol, _, fire_steps = relax_mesh(
+        x_sol, prev_arr, p_cfg, mesh_force=polish_mesh_force
+    )
   stats = {
       'cg_iters': float(int(n_it)),
       'rel_res': float(rel_res),
