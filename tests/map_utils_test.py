@@ -20,6 +20,8 @@ from unittest import mock
 from absl.testing import absltest
 from connectomics.common import bounding_box
 from connectomics.volume import subvolume
+import jax
+import jax.numpy as jnp
 import numpy as np
 from scipy import interpolate
 from scipy import ndimage
@@ -1245,6 +1247,280 @@ class MapUtilsTest(absltest.TestCase):
         np.testing.assert_allclose(
             filled[ch, 0], expected, rtol=1e-6, atol=1e-6, equal_nan=True
         )
+
+  def test_invert_maps_2d_jax_matches_invert_map_and_nan_fallback(self):
+    stride = 20.0
+    hm, wm = 16, 20
+    yy, xx = np.mgrid[:hm, :wm].astype(np.float32)
+    maps = np.zeros((2, 3, hm, wm), dtype=np.float32)
+    for z in range(3):
+      maps[0, z] = 2.5 * np.sin(xx / 5.0 + z) + 0.3 * (yy - hm / 2)
+      maps[1, z] = -2.0 * np.cos(yy / 4.0 - z) + 0.25 * (xx - wm / 2)
+    # Introduce NaN on z=2 to exercise automatic fallback on partial NaN slice.
+    maps[:, 2, 0:2, 0:2] = np.nan
+
+    src_box = bounding_box.BoundingBox(start=(10, 20, 0), size=(wm, hm, 3))
+    dst_box = bounding_box.BoundingBox(
+        start=(9, 19, 0), size=(wm + 2, hm + 2, 3)
+    )
+
+    inv_ref = map_utils.invert_map(maps, src_box, dst_box, stride)
+    inv_jax = map_utils.invert_maps_2d_jax(maps, src_box, dst_box, stride)
+    self.assertEqual(inv_jax.shape, inv_ref.shape)
+    self.assertEqual(inv_jax.dtype, np.float32)
+
+    # Dense slices z=0,1 match Newton reference to < 1e-3 px in-domain.
+    in_dom = np.all(np.isfinite(inv_ref[:, :2]), axis=0)
+    self.assertGreater(int(np.sum(in_dom)), 0)
+    np.testing.assert_allclose(
+        inv_jax[0, :2][in_dom], inv_ref[0, :2][in_dom], atol=1e-3
+    )
+    np.testing.assert_allclose(
+        inv_jax[1, :2][in_dom], inv_ref[1, :2][in_dom], atol=1e-3
+    )
+    # Partial-NaN slice z=2 matches invert_map fallback exactly.
+    np.testing.assert_allclose(
+        inv_jax[:, 2], inv_ref[:, 2], atol=1e-5, equal_nan=True
+    )
+
+    # Device-resident return_jax_array=True and outer jax.jit composability.
+    jitted = jax.jit(
+        lambda m: map_utils.invert_maps_2d_jax(
+            m, src_box, dst_box, stride, return_jax_array=True
+        )
+    )
+    inv_dev = jitted(jnp.asarray(maps[:, :2]))
+    self.assertIsInstance(inv_dev, jax.Array)
+    np.testing.assert_allclose(np.asarray(inv_dev), inv_jax[:, :2], atol=1e-5)
+
+  def test_invert_maps_2d_jax_large_grid_translation_compression_and_folds(
+      self,
+  ):
+    # 1. Large grid (W=4096, stride=40) stays well below < 1e-3 px accuracy
+    #    (no float32 absolute-coordinate cancellation at gx ~ 4095).
+    hm_lg, wm_lg = 4, 4096
+    yy_lg, xx_lg = np.mgrid[:hm_lg, :wm_lg].astype(np.float32)
+    maps_lg = np.zeros((2, 1, hm_lg, wm_lg), dtype=np.float32)
+    maps_lg[0, 0] = 6.0 * np.sin(xx_lg / 50.0) + 1.5 * np.cos(yy_lg / 2.0)
+    maps_lg[1, 0] = -4.0 * np.cos(yy_lg / 2.0) + 1.0 * np.sin(xx_lg / 40.0)
+    box_lg = bounding_box.BoundingBox(start=(0, 0, 0), size=(wm_lg, hm_lg, 1))
+    inv_lg = map_utils.invert_maps_2d_jax(
+        maps_lg, box_lg, box_lg, stride=40.0, return_jax_array=True
+    )
+    # Verify f(f^{-1}(g)) == g in-domain in float64 to < 1e-3 px.
+    inv_lg_np = np.asarray(inv_lg)
+    qx = xx_lg.astype(np.float64) + inv_lg_np[0, 0].astype(np.float64) / 40.0
+    qy = yy_lg.astype(np.float64) + inv_lg_np[1, 0].astype(np.float64) / 40.0
+    in_dom_lg = (
+        (qx >= 0.0) & (qx <= wm_lg - 1) & (qy >= 0.0) & (qy <= hm_lg - 1)
+    )
+    self.assertGreater(int(np.sum(in_dom_lg)), 0)
+    coords = [qy[in_dom_lg], qx[in_dom_lg]]
+    ux_eval = ndimage.map_coordinates(
+        maps_lg[0, 0].astype(np.float64), coords, order=1
+    )
+    uy_eval = ndimage.map_coordinates(
+        maps_lg[1, 0].astype(np.float64), coords, order=1
+    )
+    np.testing.assert_allclose(
+        inv_lg_np[0, 0][in_dom_lg] + ux_eval, 0.0, atol=1e-3
+    )
+    np.testing.assert_allclose(
+        inv_lg_np[1, 0][in_dom_lg] + uy_eval, 0.0, atol=1e-3
+    )
+
+    # 2. Large translation + outer_box + anisotropic stride + compression
+    #    (det = 0.35 * 0.45 = 0.1575 < 0.25, strictly injective).
+    hm, wm = 16, 20
+    stride_yx = (15.0, 40.0)
+    yy, xx = np.mgrid[:hm, :wm].astype(np.float32)
+    maps_tr = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    maps_tr[0, 0] = (
+        180.0 - 0.65 * stride_yx[1] * (xx - wm / 2.0) + 5.0 * np.sin(yy / 4.0)
+    )
+    maps_tr[1, 0] = (
+        -90.0 - 0.55 * stride_yx[0] * (yy - hm / 2.0) + 3.0 * np.cos(xx / 5.0)
+    )
+    src_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(wm, hm, 1))
+    dst_box = map_utils.outer_box(maps_tr, src_box, stride_yx)
+    inv_tr = map_utils.invert_maps_2d_jax(
+        maps_tr, src_box, dst_box, stride_yx, num_iters=6
+    )
+    ref_tr = map_utils.invert_map(maps_tr, src_box, dst_box, stride_yx)
+    in_dom_tr = np.all(np.isfinite(ref_tr), axis=0)
+    self.assertGreater(int(np.sum(in_dom_tr)), 0)
+    np.testing.assert_allclose(
+        inv_tr[:, in_dom_tr], ref_tr[:, in_dom_tr], atol=1e-3
+    )
+
+    # 3. Non-injective folded dense slice falls back cleanly to invert_map.
+    maps_fold = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    maps_fold[0, 0] = -1.5 * 20.0 * xx  # 1 + dux/dx = -0.5 <= 0 (folded)
+    box_f = bounding_box.BoundingBox(start=(0, 0, 0), size=(wm, hm, 1))
+    inv_fold = map_utils.invert_maps_2d_jax(maps_fold, box_f, box_f, 20.0)
+    ref_fold = map_utils.invert_map(maps_fold, box_f, box_f, 20.0)
+    np.testing.assert_allclose(inv_fold, ref_fold, atol=1e-5, equal_nan=True)
+
+    # 4. Scalar offsets and strides do not cause JIT recompilations.
+    maps_zero = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    _ = map_utils.invert_maps_2d_jax(maps_zero, box_f, box_f, 20.0)
+    cache_before = map_utils._invert_maps_2d_newton_jit._cache_size()  # pylint: disable=protected-access
+    for ox, oy, st in ((3, 5, 20.0), (-7, 2, 32.0), (11, -4, 40.0)):
+      dst_c = bounding_box.BoundingBox(start=(ox, oy, 0), size=(wm, hm, 1))
+      _ = map_utils.invert_maps_2d_jax(maps_zero, box_f, dst_c, st)
+    self.assertEqual(
+        map_utils._invert_maps_2d_newton_jit._cache_size(), cache_before  # pylint: disable=protected-access
+    )
+
+  def test_invert_maps_2d_jax_empty_and_invalid_inputs(self):
+    box_ok = bounding_box.BoundingBox(start=(0, 0, 0), size=(8, 6, 1))
+    box_empty_dst = bounding_box.BoundingBox(start=(0, 0, 0), size=(0, 6, 1))
+    maps_ok = np.zeros((2, 1, 6, 8), dtype=np.float32)
+
+    for ret_jax in (False, True):
+      with self.subTest(return_jax_array=ret_jax):
+        # Empty Z or empty dst_box -> empty zeros array.
+        out_z0 = map_utils.invert_maps_2d_jax(
+            np.zeros((2, 0, 6, 8), dtype=np.float32),
+            box_ok,
+            box_ok,
+            20.0,
+            return_jax_array=ret_jax,
+        )
+        self.assertEqual(out_z0.shape, (2, 0, 6, 8))
+        out_d0 = map_utils.invert_maps_2d_jax(
+            maps_ok, box_ok, box_empty_dst, 20.0, return_jax_array=ret_jax
+        )
+        self.assertEqual(out_d0.shape, (2, 1, 6, 0))
+
+        # Empty source spatial dims -> all-NaN output without XLA gather crash.
+        for src_shape in ((2, 1, 0, 8), (2, 1, 6, 0)):
+          out_s0 = map_utils.invert_maps_2d_jax(
+              np.zeros(src_shape, dtype=np.float32),
+              box_ok,
+              box_ok,
+              20.0,
+              return_jax_array=ret_jax,
+          )
+          self.assertEqual(out_s0.shape, (2, 1, 6, 8))
+          self.assertTrue(np.all(np.isnan(np.asarray(out_s0))))
+
+    with self.assertRaises(ValueError):
+      map_utils.invert_maps_2d_jax(maps_ok, box_ok, box_ok, stride=0.0)
+    with self.assertRaises(ValueError):
+      map_utils.invert_maps_2d_jax(
+          maps_ok, box_ok, box_ok, stride=(-10.0, 20.0)
+      )
+    with self.assertRaises(ValueError):
+      map_utils.invert_maps_2d_jax(
+          maps_ok, box_ok, box_ok, stride=20.0, num_iters=-1
+      )
+
+  def test_invert_maps_2d_jax_expansion_residual_and_1d_fallback(self):
+    # 1. Strong expansion map (1 + dux/dx = 3.5) converges without 2-cycling
+    #    for both return_jax_array=False and return_jax_array=True, and
+    #    constantly extrapolates outside the forward domain.
+    hm, wm = 16, 20
+    stride = 20.0
+    yy, xx = np.mgrid[:hm, :wm].astype(np.float32)
+    maps_exp = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    maps_exp[0, 0] = 2.5 * stride * (xx - 9.5) + 0.2 * stride * (yy - 7.5)
+    maps_exp[1, 0] = 1.8 * stride * (yy - 7.5)
+    src_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(wm, hm, 1))
+    # Reuse (wm + 2, hm + 2) target shape already compiled in earlier tests
+    # while still exercising out-of-domain boundary extrapolation.
+    dst_box = bounding_box.BoundingBox(
+        start=(-1, -1, 0), size=(wm + 2, hm + 2, 1)
+    )
+    ref_exp = map_utils.invert_map(maps_exp, src_box, dst_box, stride)
+    in_dom_exp = np.all(np.isfinite(ref_exp), axis=0)
+    self.assertGreater(int(np.sum(in_dom_exp)), 0)
+    for ret_jax in (False, True):
+      with self.subTest(case='expansion', return_jax_array=ret_jax):
+        inv_exp = np.asarray(
+            map_utils.invert_maps_2d_jax(
+                maps_exp, src_box, dst_box, stride, return_jax_array=ret_jax
+            )
+        )
+        np.testing.assert_allclose(
+            inv_exp[:, in_dom_exp], ref_exp[:, in_dom_exp], atol=1e-3
+        )
+        self.assertTrue(np.all(np.isfinite(inv_exp)))
+
+    # 2. Unconverged slice (small num_iters on a strictly injective curved map)
+    #    passes Gale-Nikaido (converges at num_iters=6) yet fails the
+    #    post-iteration residual check at num_iters=1 and falls back to
+    #    invert_map when return_jax_array=False.
+    maps_nl = np.zeros((2, 1, hm, wm), dtype=np.float32)
+    maps_nl[0, 0] = 2.0 * stride * np.sin(xx / 4.0) + 0.5 * stride * np.sin(
+        yy / 3.0
+    )
+    maps_nl[1, 0] = 2.0 * stride * np.cos(yy / 4.0) + 0.5 * stride * np.cos(
+        xx / 3.0
+    )
+    ref_nl = map_utils.invert_map(maps_nl, src_box, src_box, stride)
+    _, valid_conv = map_utils._invert_maps_2d_newton_jit(  # pylint: disable=protected-access
+        jnp.asarray(np.transpose(maps_nl, (1, 0, 2, 3))),
+        off_x=jnp.float32(0.0),
+        off_y=jnp.float32(0.0),
+        dst_h=hm,
+        dst_w=wm,
+        stride_x=jnp.float32(stride),
+        stride_y=jnp.float32(stride),
+        num_iters=jnp.int32(6),
+        check_injective=True,
+    )
+    self.assertTrue(bool(np.asarray(valid_conv)[0]))
+    _, valid_unconv = map_utils._invert_maps_2d_newton_jit(  # pylint: disable=protected-access
+        jnp.asarray(np.transpose(maps_nl, (1, 0, 2, 3))),
+        off_x=jnp.float32(0.0),
+        off_y=jnp.float32(0.0),
+        dst_h=hm,
+        dst_w=wm,
+        stride_x=jnp.float32(stride),
+        stride_y=jnp.float32(stride),
+        num_iters=jnp.int32(1),
+        check_injective=True,
+    )
+    self.assertFalse(bool(np.asarray(valid_unconv)[0]))
+    inv_nl_fallback = map_utils.invert_maps_2d_jax(
+        maps_nl, src_box, src_box, stride, num_iters=1, return_jax_array=False
+    )
+    np.testing.assert_allclose(
+        inv_nl_fallback, ref_nl, atol=1e-5, equal_nan=True
+    )
+
+    # 3. Degenerate 1D slices (hm < 2 or wm < 2) are rejected by the validity
+    #    mask and fall back to invert_map (including folded 1D maps).
+    for shape in ((2, 1, 1, 10), (2, 1, 10, 1)):
+      with self.subTest(case='1d_fallback', shape=shape):
+        maps_1d = np.zeros(shape, dtype=np.float32)
+        if shape[3] > 1:
+          maps_1d[0, 0, 0] = (
+              -1.5 * stride * np.arange(shape[3], dtype=np.float32)
+          )
+        else:
+          maps_1d[1, 0, :, 0] = (
+              -1.5 * stride * np.arange(shape[2], dtype=np.float32)
+          )
+        box_1d = bounding_box.BoundingBox(
+            start=(0, 0, 0), size=(shape[3], shape[2], 1)
+        )
+        inv_1d = map_utils.invert_maps_2d_jax(maps_1d, box_1d, box_1d, stride)
+        ref_1d = map_utils.invert_map(maps_1d, box_1d, box_1d, stride)
+        np.testing.assert_allclose(inv_1d, ref_1d, atol=1e-5, equal_nan=True)
+    _, valid_1d = map_utils._invert_maps_2d_newton_jit(  # pylint: disable=protected-access
+        jnp.zeros((1, 2, 1, 10), dtype=jnp.float32),
+        off_x=jnp.float32(0.0),
+        off_y=jnp.float32(0.0),
+        dst_h=1,
+        dst_w=10,
+        stride_x=jnp.float32(stride),
+        stride_y=jnp.float32(stride),
+        num_iters=jnp.int32(6),
+        check_injective=True,
+    )
+    self.assertFalse(bool(np.asarray(valid_1d)[0]))
 
 
 if __name__ == '__main__':

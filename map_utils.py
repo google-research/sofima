@@ -1605,3 +1605,301 @@ def make_affine_map(
       + matrix[:, 3][:, np.newaxis]
   ).reshape(coord_map.shape)
   return affine_absolute - coord_map
+
+
+@ft.partial(
+    jax.jit,
+    static_argnames=('dst_h', 'dst_w', 'check_injective'),
+)
+def _invert_maps_2d_newton_jit(
+    maps_n: jax.Array,
+    *,
+    off_x: float | jax.Array,
+    off_y: float | jax.Array,
+    dst_h: int,
+    dst_w: int,
+    stride_x: float | jax.Array,
+    stride_y: float | jax.Array,
+    num_iters: int | jax.Array,
+    check_injective: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+  """Batched 2D Newton coordinate-map inversion in relative format on device.
+
+  Args:
+    maps_n: `[N, 2, src_h, src_w]` float32 relative pixel offsets (`[dx, dy]`).
+    off_x: `src_box.start[0] - dst_box.start[0]` in grid units.
+    off_y: `src_box.start[1] - dst_box.start[1]` in grid units.
+    dst_h: target-box height in grid nodes.
+    dst_w: target-box width in grid nodes.
+    stride_x: X map stride in pixels.
+    stride_y: Y map stride in pixels.
+    num_iters: Newton iterations per node.
+    check_injective: when True, also returns a `[N]` bool mask indicating which
+      slices satisfy the 2D Gale-Nikaido P-matrix injectivity check (with `src_h
+      >= 2` and `src_w >= 2`) and converged to `<= 1e-4` grid-unit
+      post-iteration Newton residual.
+
+  Returns:
+    `[N, 2, dst_h, dst_w]` float32 relative inverse offsets matching
+    `invert_map` + `fill_missing(..., extrapolate=True)` on smooth maps (or
+    `(inv_n, valid_mask)` when `check_injective` is True).
+  """
+  hm, wm = maps_n.shape[2], maps_n.shape[3]
+  off_x_f = jnp.asarray(off_x, dtype=jnp.float32)
+  off_y_f = jnp.asarray(off_y, dtype=jnp.float32)
+  stride_x_f = jnp.asarray(stride_x, dtype=jnp.float32)
+  stride_y_f = jnp.asarray(stride_y, dtype=jnp.float32)
+  ux_all = maps_n[:, 0] / stride_x_f
+  uy_all = maps_n[:, 1] / stride_y_f
+  # Target coordinates expressed in source mesh-grid coordinates.
+  gy = (jnp.arange(dst_h, dtype=jnp.float32) - off_y_f)[:, None]
+  gx = (jnp.arange(dst_w, dtype=jnp.float32) - off_x_f)[None, :]
+  max_x = float(max(wm - 1, 0))
+  max_y = float(max(hm - 1, 0))
+  lo_x = -gx
+  hi_x = max_x - gx
+  lo_y = -gy
+  hi_y = max_y - gy
+  hi_x0 = max(wm - 2, 0)
+  hi_y0 = max(hm - 2, 0)
+
+  def _eval_with_grad(
+      field: jax.Array,
+      x: jax.Array,
+      y: jax.Array,
+      in_x: jax.Array | None = None,
+      in_y: jax.Array | None = None,
+  ):
+    xc = jnp.clip(x, 0.0, max_x)
+    yc = jnp.clip(y, 0.0, max_y)
+    x0 = jnp.clip(jnp.floor(xc).astype(jnp.int32), 0, hi_x0)
+    y0 = jnp.clip(jnp.floor(yc).astype(jnp.int32), 0, hi_y0)
+    x1 = jnp.minimum(x0 + 1, wm - 1)
+    y1 = jnp.minimum(y0 + 1, hm - 1)
+    fx = xc - x0.astype(jnp.float32)
+    fy = yc - y0.astype(jnp.float32)
+    f00 = field[y0, x0]
+    f01 = field[y0, x1]
+    f10 = field[y1, x0]
+    f11 = field[y1, x1]
+    val = (1.0 - fy) * ((1.0 - fx) * f00 + fx * f01) + fy * (
+        (1.0 - fx) * f10 + fx * f11
+    )
+    if in_x is None:
+      in_x = (x >= 0.0) & (x <= max_x)
+    if in_y is None:
+      in_y = (y >= 0.0) & (y <= max_y)
+    dv_dx = jnp.where(in_x, (1.0 - fy) * (f01 - f00) + fy * (f11 - f10), 0.0)
+    dv_dy = jnp.where(in_y, (1.0 - fx) * (f10 - f00) + fx * (f11 - f01), 0.0)
+    return val, dv_dx, dv_dy
+
+  def _invert_one(ux: jax.Array, uy: jax.Array) -> tuple[jax.Array, jax.Array]:
+    valid_u = jnp.isfinite(ux) & jnp.isfinite(uy)
+    n_valid = jnp.maximum(jnp.sum(valid_u, dtype=jnp.float32), 1.0)
+    mean_ux = jnp.sum(jnp.where(valid_u, ux, 0.0), dtype=jnp.float32) / n_valid
+    mean_uy = jnp.sum(jnp.where(valid_u, uy, 0.0), dtype=jnp.float32) / n_valid
+    u0x, _, _ = _eval_with_grad(ux, gx - mean_ux, gy - mean_uy)
+    u0y, _, _ = _eval_with_grad(uy, gx - mean_ux, gy - mean_uy)
+    # Iterate on relative offset (ox = x - gx, oy = y - gy) to avoid float32
+    # catastrophic cancellation on large grids (e.g., W >= 1024).
+    # Clamp the initial iterate into [0, max_x] x [0, max_y] so strong
+    # expansion maps start inside the domain with interior gradients.
+    ox = jnp.clip(-u0x, lo_x, hi_x).astype(jnp.float32)
+    oy = jnp.clip(-u0y, lo_y, hi_y).astype(jnp.float32)
+    neg_inf = jnp.float32(-jnp.inf)
+    pos_inf = jnp.float32(jnp.inf)
+
+    def _step(_, carry):
+      ox_c, oy_c = carry
+      in_x = (ox_c >= lo_x) & (ox_c <= hi_x)
+      in_y = (oy_c >= lo_y) & (oy_c <= hi_y)
+      vx, dux_dx, dux_dy = _eval_with_grad(ux, gx + ox_c, gy + oy_c, in_x, in_y)
+      vy, duy_dx, duy_dy = _eval_with_grad(uy, gx + ox_c, gy + oy_c, in_x, in_y)
+      rx = ox_c + vx
+      ry = oy_c + vy
+      j00 = 1.0 + dux_dx
+      j01 = dux_dy
+      j10 = duy_dx
+      j11 = 1.0 + duy_dy
+      det = j00 * j11 - j01 * j10
+      good = jnp.abs(det) > 1e-6
+      safe_det = jnp.where(good, det, 1.0)
+      dx = jnp.where(good, (j11 * rx - j01 * ry) / safe_det, rx)
+      dy = jnp.where(good, (-j10 * rx + j00 * ry) / safe_det, ry)
+      # Prevent single Newton steps from jumping across [0, max_x] / [0, max_y]
+      # between opposite exterior half-planes (eliminating 2-cycles on expansion
+      # maps while allowing boundary iterates to exit for constant
+      # extrapolation).
+      ox_lo = jnp.where(
+          ox_c > hi_x, hi_x, jnp.where(ox_c > lo_x, lo_x, neg_inf)
+      )
+      ox_hi = jnp.where(
+          ox_c < lo_x, lo_x, jnp.where(ox_c < hi_x, hi_x, pos_inf)
+      )
+      oy_lo = jnp.where(
+          oy_c > hi_y, hi_y, jnp.where(oy_c > lo_y, lo_y, neg_inf)
+      )
+      oy_hi = jnp.where(
+          oy_c < lo_y, lo_y, jnp.where(oy_c < hi_y, hi_y, pos_inf)
+      )
+      return (
+          jnp.clip(ox_c - dx, ox_lo, ox_hi).astype(jnp.float32),
+          jnp.clip(oy_c - dy, oy_lo, oy_hi).astype(jnp.float32),
+      )
+
+    ox, oy = jax.lax.fori_loop(0, num_iters, _step, (ox, oy))
+    # Relative inverse offset in pixels: ox * stride_x.
+    inv_slice = jnp.stack([ox * stride_x_f, oy * stride_y_f], axis=0)
+    if not check_injective:
+      return inv_slice, jnp.bool_(True)
+    vx_f, _, _ = _eval_with_grad(ux, gx + ox, gy + oy)
+    vy_f, _, _ = _eval_with_grad(uy, gx + ox, gy + oy)
+    converged = jnp.all(
+        (jnp.abs(ox + vx_f) <= 1e-4) & (jnp.abs(oy + vy_f) <= 1e-4)
+    )
+    return inv_slice, converged
+
+  inv_n, converged = jax.vmap(_invert_one)(ux_all, uy_all)
+  if not check_injective:
+    return inv_n
+
+  if hm < 2 or wm < 2:
+    valid = jnp.zeros((maps_n.shape[0],), dtype=jnp.bool_)
+  else:
+    dux_dx = jnp.diff(ux_all, axis=-1)
+    duy_dy = jnp.diff(uy_all, axis=-2)
+    dux_dy = jnp.diff(ux_all, axis=-2)
+    duy_dx = jnp.diff(uy_all, axis=-1)
+    valid = (
+        converged
+        & (jnp.min(1.0 + dux_dx, axis=(-2, -1)) > 0.05)
+        & (jnp.min(1.0 + duy_dy, axis=(-2, -1)) > 0.05)
+    )
+    opts = (slice(None, -1), slice(1, None))
+    for cy in opts:
+      for cx in opts:
+        j00_c = 1.0 + dux_dx[:, cy, :]
+        j01_c = dux_dy[:, :, cx]
+        j10_c = duy_dx[:, cy, :]
+        j11_c = 1.0 + duy_dy[:, :, cx]
+        det_c = j00_c * j11_c - j01_c * j10_c
+        valid = valid & (jnp.min(det_c, axis=(-2, -1)) > 0.05)
+  return inv_n, valid
+
+
+def invert_maps_2d_jax(
+    coord_map: np.ndarray | jax.Array,
+    src_box: bounding_box.BoundingBox,
+    dst_box: bounding_box.BoundingBox,
+    stride: StrideZYX,
+    num_iters: int = 6,
+    return_jax_array: bool = False,
+) -> Any:
+  """Inverts a batch of 2D coordinate maps `[2, z, y, x]` on JAX via Newton.
+
+  Matches `invert_map` + `fill_missing(..., extrapolate=True)` to `< 1e-3 px`
+  on smooth in-domain elastic alignment maps while running in milliseconds on
+  GPU across hundreds of sections. When `return_jax_array` is False, slices
+  containing `NaN` entries, degenerate (`src_h < 2` or `src_w < 2`), failing
+  the 2D Gale-Nikaido injectivity check (folds), or failing the post-iteration
+  Newton residual check fall back to `invert_map` automatically. When
+  `return_jax_array` is True, execution stays purely on device with no host
+  synchronization and assumes smooth injective maps without folds or `NaN`s.
+
+  Args:
+    coord_map: `[2, z, y, x]` relative coordinate map
+    src_box: bounding box of `coord_map`
+    dst_box: target bounding box for the inverse map
+    stride: `(sy, sx)` or scalar map stride in pixels
+    num_iters: Newton iterations per grid node (default 6)
+    return_jax_array: when True and input is a device `jax.Array`, runs purely
+      on device and returns `[2, z, dst_h, dst_w]` `jax.Array` with zero host
+      synchronization
+
+  Returns:
+    `[2, z, dst_h, dst_w]` float32 relative inverse coordinate map.
+  """
+  stride_yx = _as_vec(stride, 2)
+  stride_y, stride_x = float(stride_yx[0]), float(stride_yx[1])
+  if stride_x <= 0.0 or stride_y <= 0.0:
+    raise ValueError(f'stride must be positive, got ({stride_y}, {stride_x}).')
+  num_iters_int = int(num_iters)
+  if num_iters_int < 0:
+    raise ValueError(f'num_iters must be non-negative, got {num_iters_int}.')
+  dst_h = int(dst_box.size[1])
+  dst_w = int(dst_box.size[0])
+  off_x = float(src_box.start[0] - dst_box.start[0])
+  off_y = float(src_box.start[1] - dst_box.start[1])
+
+  if return_jax_array:
+    cm_dev = jnp.asarray(coord_map, dtype=jnp.float32)
+    if cm_dev.ndim != 4 or cm_dev.shape[0] != 2:
+      raise ValueError(
+          f'Expected [2, z, y, x] 2D coord_map, got shape {cm_dev.shape}.'
+      )
+    if cm_dev.shape[1] == 0 or dst_h == 0 or dst_w == 0:
+      return jnp.zeros((2, cm_dev.shape[1], dst_h, dst_w), dtype=jnp.float32)
+    if cm_dev.shape[2] == 0 or cm_dev.shape[3] == 0:
+      return jnp.full(
+          (2, cm_dev.shape[1], dst_h, dst_w), jnp.nan, dtype=jnp.float32
+      )
+    inv_n_dev = _invert_maps_2d_newton_jit(
+        jnp.transpose(cm_dev, (1, 0, 2, 3)),
+        off_x=jnp.float32(off_x),
+        off_y=jnp.float32(off_y),
+        dst_h=dst_h,
+        dst_w=dst_w,
+        stride_x=jnp.float32(stride_x),
+        stride_y=jnp.float32(stride_y),
+        num_iters=jnp.int32(num_iters_int),
+    )
+    assert isinstance(inv_n_dev, jax.Array)
+    return jnp.transpose(inv_n_dev, (1, 0, 2, 3))
+
+  cm = np.asarray(coord_map, dtype=np.float32)
+  if cm.ndim != 4 or cm.shape[0] != 2:
+    raise ValueError(
+        f'Expected [2, z, y, x] 2D coord_map, got shape {cm.shape}.'
+    )
+  n_z = cm.shape[1]
+  if n_z == 0 or dst_h == 0 or dst_w == 0:
+    return np.zeros((2, n_z, dst_h, dst_w), dtype=np.float32)
+  if cm.shape[2] == 0 or cm.shape[3] == 0:
+    return np.full((2, n_z, dst_h, dst_w), np.nan, dtype=np.float32)
+  if cm.shape[2] < 2 or cm.shape[3] < 2:
+    return invert_map(cm, src_box, dst_box, stride).astype(np.float32)
+
+  finite_z = np.all(np.isfinite(cm), axis=(0, 2, 3))
+  if not np.any(finite_z):
+    return invert_map(cm, src_box, dst_box, stride).astype(np.float32)
+
+  out = np.full((2, n_z, dst_h, dst_w), np.nan, dtype=np.float32)
+
+  good_idx = np.flatnonzero(finite_z)
+  maps_n = np.transpose(cm[:, good_idx, :, :], (1, 0, 2, 3))
+  inv_n_dev, inj_dev = _invert_maps_2d_newton_jit(
+      jnp.asarray(maps_n, dtype=jnp.float32),
+      off_x=jnp.float32(off_x),
+      off_y=jnp.float32(off_y),
+      dst_h=dst_h,
+      dst_w=dst_w,
+      stride_x=jnp.float32(stride_x),
+      stride_y=jnp.float32(stride_y),
+      num_iters=jnp.int32(num_iters_int),
+      check_injective=True,
+  )
+  inv_n, inj_mask = jax.device_get((inv_n_dev, inj_dev))
+  inv_n = np.asarray(inv_n, dtype=np.float32)
+  inj_mask = np.asarray(inj_mask, dtype=bool)
+  ok_pos = np.flatnonzero(inj_mask)
+  if ok_pos.size > 0:
+    out[:, good_idx[ok_pos], :, :] = np.transpose(inv_n[ok_pos], (1, 0, 2, 3))
+
+  fallback_mask = ~finite_z
+  fallback_mask[good_idx[~inj_mask]] = True
+  bad_idx = np.flatnonzero(fallback_mask)
+  if bad_idx.size > 0:
+    inv_bad = invert_map(cm[:, bad_idx, :, :], src_box, dst_box, stride)
+    out[:, bad_idx, :, :] = inv_bad.astype(np.float32)
+
+  return out
