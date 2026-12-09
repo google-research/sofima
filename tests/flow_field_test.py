@@ -1189,6 +1189,202 @@ class FlowFieldTest(parameterized.TestCase):
     )
     np.testing.assert_allclose(peaks[0, :2], [3.0, -3.0], atol=0.0)
 
+  def test_flow_field_z_stack_fast_jax_matches_overlap_save(self):
+    rng = np.random.default_rng(101)
+    base = rng.normal(128.0, 30.0, size=(280, 280)).astype(np.float32)
+    # 3 sections with known rigid shifts: (0, 0), (-3, +4), (-6, +8).
+    stack = np.stack(
+        [
+            base[24:248, 24:248],
+            base[28:252, 21:245],
+            base[32:256, 18:242],
+        ],
+        axis=0,
+    )
+    for step in (32, 64):
+      with self.subTest(step=step):
+        fast_out = np.asarray(
+            flow_field.flow_field_z_stack_fast_jax(
+                stack,
+                patch_size=(64, 64),
+                step=(step, step),
+                max_shift=16,
+                z_stride=1,
+            )
+        )
+        mfc = flow_field.JAXMaskedXCorrWithStatsCalculator(max_shift=16)
+        ref_out = np.asarray(
+            mfc.flow_field_z_stack(
+                stack, [(0, 1), (1, 2)], patch_size=(64, 64), step=(step, step)
+            )
+        )
+        self.assertEqual(fast_out.shape, ref_out.shape)
+        # Strictly interior patches match all 4 channels (dx, dy, sharpness,
+        # ratio) against reference Overlap-Save.
+        np.testing.assert_allclose(fast_out[0], -3.0, atol=1e-4)
+        np.testing.assert_allclose(fast_out[1], 4.0, atol=1e-4)
+        np.testing.assert_allclose(
+            fast_out[:, :, 1:-1, 1:-1],
+            ref_out[:, :, 1:-1, 1:-1],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+  def test_flow_field_z_stack_fast_jax_halo_near_and_beyond_max_shift(self):
+    rng = np.random.default_rng(202)
+    raw = rng.normal(0.0, 1.0, size=(320, 320)).astype(np.float32)
+    # Smooth texture so truncated shoulders near ±max_shift would create fake
+    # local maxima without the extended r_ext halo.
+    kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32) / 16.0
+    smooth = np.apply_along_axis(
+        lambda x: np.convolve(x, kernel, mode='same'), 0, raw
+    )
+    smooth = np.apply_along_axis(
+        lambda x: np.convolve(x, kernel, mode='same'), 1, smooth
+    )
+
+    # 1. Valid shift near max_shift (dx=+15, max_shift=16, peak_radius=5):
+    # sharpness on interior patches must match reference Overlap-Save.
+    stack_near = np.stack(
+        [smooth[40:264, 40:264], smooth[40:264, 55:279]], axis=0
+    )
+    fast_near = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            stack_near, patch_size=64, step=32, max_shift=16
+        )
+    )
+    ref_near = np.asarray(
+        flow_field.JAXMaskedXCorrWithStatsCalculator(
+            max_shift=16
+        ).flow_field_z_stack(stack_near, [(0, 1)], patch_size=64, step=32)
+    )
+    np.testing.assert_allclose(
+        fast_near[:, :, 1:-1, 1:-1],
+        ref_near[:, :, 1:-1, 1:-1],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    # 2. Out-of-range shift (dx=+18 > max_shift=16): interior patches must be
+    # suppressed to NaN rather than pinned to +16.
+    stack_beyond = np.stack(
+        [smooth[40:264, 40:264], smooth[40:264, 58:282]], axis=0
+    )
+    fast_beyond = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            stack_beyond, patch_size=64, step=32, max_shift=16
+        )
+    )
+    self.assertTrue(np.all(np.isnan(fast_beyond[:2, :, 1:-1, 1:-1])))
+
+    # 3. Degenerate max_shift=0 matches reference sharpness on interior patches.
+    stack_zero = np.stack(
+        [smooth[40:264, 40:264], smooth[40:264, 40:264]], axis=0
+    )
+    fast_zero = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            stack_zero, patch_size=64, step=32, max_shift=0
+        )
+    )
+    ref_zero = np.asarray(
+        flow_field.JAXMaskedXCorrWithStatsCalculator(
+            max_shift=0
+        ).flow_field_z_stack(stack_zero, [(0, 1)], patch_size=64, step=32)
+    )
+    np.testing.assert_allclose(
+        fast_zero[:, :, 1:-1, 1:-1],
+        ref_zero[:, :, 1:-1, 1:-1],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+  def test_flow_field_z_stack_fast_jax_trailing_pixels_and_outer_jit(self):
+    rng = np.random.default_rng(303)
+    base = rng.normal(128.0, 30.0, size=(280, 280)).astype(np.float32)
+    # 220x220 is non-multiple of step=32 (use_h=use_w=192); shift (+22, +22)
+    # requires real trailing pixels [192:220] for bottom/right border patches.
+    stack = np.stack(
+        [base[0:220, 0:220], base[22:242, 22:242]],
+        axis=0,
+    )
+    jitted = flow_field.jax.jit(
+        lambda s: flow_field.flow_field_z_stack_fast_jax(
+            s, patch_size=64, step=32, max_shift=24
+        )
+    )
+    out = np.asarray(jitted(flow_field.jnp.asarray(stack)))
+    np.testing.assert_allclose(out[0, 0, -1, -1], 22.0, atol=1e-4)
+    np.testing.assert_allclose(out[1, 0, -1, -1], 22.0, atol=1e-4)
+
+    # Extreme-scale float32 inputs do not overflow/underflow to NaN.
+    for scale in (1e20, 1e-22):
+      with self.subTest(scale=scale):
+        scaled = (stack * np.float32(scale)).astype(np.float32)
+        out_scaled = flow_field.flow_field_z_stack_fast_jax(
+            scaled,
+            patch_size=64,
+            step=32,
+            max_shift=24,
+            return_jax_array=False,
+        )
+        self.assertIsInstance(out_scaled, np.ndarray)
+        np.testing.assert_allclose(out_scaled[0, 0, 2, 2], 22.0, atol=1e-4)
+        np.testing.assert_allclose(out_scaled[1, 0, 2, 2], 22.0, atol=1e-4)
+
+  def test_flow_field_z_stack_fast_jax_edges_and_validation(self):
+    rng = np.random.default_rng(404)
+    stack = rng.normal(0.0, 1.0, size=(3, 128, 128)).astype(np.float32)
+
+    # z_stride > 1, n_z == z_stride, and n_z < z_stride.
+    out_s2 = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            stack, patch_size=64, step=32, max_shift=8, z_stride=2
+        )
+    )
+    self.assertEqual(out_s2.shape, (4, 1, 3, 3))
+    out_eq = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            stack, patch_size=64, step=32, max_shift=8, z_stride=3
+        )
+    )
+    self.assertEqual(out_eq.shape, (4, 0, 3, 3))
+    out_lt = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            stack, patch_size=64, step=32, max_shift=8, z_stride=4
+        )
+    )
+    self.assertEqual(out_lt.shape, (4, 0, 3, 3))
+
+    # Undersized spatial dimensions (h < py or w < px).
+    small = np.zeros((3, 50, 128), dtype=np.float32)
+    out_small = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            small, patch_size=64, step=32, max_shift=8
+        )
+    )
+    self.assertEqual(out_small.shape, (4, 2, 0, 3))
+    tiny = np.zeros((3, 10, 10), dtype=np.float32)
+    out_tiny = np.asarray(
+        flow_field.flow_field_z_stack_fast_jax(
+            tiny, patch_size=64, step=32, max_shift=8
+        )
+    )
+    self.assertEqual(out_tiny.shape, (4, 2, 0, 0))
+
+    # Invalid arguments raise ValueError.
+    with self.assertRaises(ValueError):
+      flow_field.flow_field_z_stack_fast_jax(stack, patch_size=0, step=32)
+    with self.assertRaises(ValueError):
+      flow_field.flow_field_z_stack_fast_jax(stack, patch_size=64, step=0)
+    with self.assertRaises(ValueError):
+      flow_field.flow_field_z_stack_fast_jax(stack, max_shift=-1)
+    with self.assertRaises(ValueError):
+      flow_field.flow_field_z_stack_fast_jax(stack, min_distance=-1)
+    with self.assertRaises(ValueError):
+      flow_field.flow_field_z_stack_fast_jax(stack, peak_radius=-1)
+    with self.assertRaises(ValueError):
+      flow_field.flow_field_z_stack_fast_jax(stack, z_stride=0)
+
 
 if __name__ == '__main__':
   absltest.main()

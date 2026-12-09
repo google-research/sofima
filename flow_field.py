@@ -2309,3 +2309,215 @@ class JAXMaskedXCorrWithStatsCalculator:
         )
 
     return all_results
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        'patch_hw',
+        'step_hw',
+        'max_shift_hw',
+        'z_stride',
+        'backend',
+        'min_distance',
+        'threshold_rel',
+        'peak_radius',
+    ),
+)
+def _z_stack_grid_zncc_jit(
+    image_stack: jax.Array,
+    *,
+    patch_hw: tuple[int, int],
+    step_hw: tuple[int, int],
+    max_shift_hw: tuple[int, int],
+    z_stride: int,
+    backend: str,
+    min_distance: int,
+    threshold_rel: float,
+    peak_radius: int,
+) -> jax.Array:
+  """Zero-host-overhead pure-JAX 1-FFT Overlap-Save ZNCC across a Z-stack."""
+  n_z, h, w = image_stack.shape
+  py, px = patch_hw
+  sy, sx = step_hw
+  ry, rx = max_shift_hw
+  halo = max(min_distance, peak_radius)
+  ey, ex = ry + halo, rx + halo
+  ky, kx = py // sy, px // sx
+  ny = (h - py) // sy + 1
+  nx = (w - px) // sx + 1
+  my, mx = ny + ky - 1, nx + kx - 1
+  use_h, use_w = my * sy, mx * sx
+  cell_pre_shape = (sy + 2 * ey, sx + 2 * ex)
+  fast_shape = (
+      _overlap_save.aligned_fft_len(cell_pre_shape[0], backend=backend),
+      _overlap_save.aligned_fft_len(cell_pre_shape[1], backend=backend),
+  )
+  valid_fft_slice = (
+      Ellipsis,
+      slice(sy - 1, sy + 2 * ey),
+      slice(sx - 1, sx + 2 * ex),
+  )
+  lag_shape = (2 * ey + 1, 2 * ex + 1)
+  n_patches = ny * nx
+  n_const = jnp.float32(float(py * px))
+
+  # Retain real trailing image pixels up to (use_h + ey, use_w + ex) before
+  # edge-replicating only the truly out-of-bounds halo inside _pair_step.
+  pre_end_h = min(h, use_h + ey)
+  pre_end_w = min(w, use_w + ex)
+  pad_hi_y = max(0, use_h + ey - h)
+  pad_hi_x = max(0, use_w + ex - w)
+  pre_slices = image_stack[: n_z - z_stride, :pre_end_h, :pre_end_w]
+  post_all = image_stack[z_stride:, :use_h, :use_w]
+
+  def _pair_step(_, pair_imgs):
+    pre_u, post_u = pair_imgs
+    pre_padded = jnp.pad(
+        pre_u,
+        ((ey, pad_hi_y), (ex, pad_hi_x)),
+        mode='edge',
+    )
+    a_macro = _overlap_save._normalize_macro_window(pre_padded, None)  # pylint: disable=protected-access
+    b_macro = _overlap_save._normalize_macro_window(post_u, None)  # pylint: disable=protected-access
+
+    a_cells = _overlap_save._extract_pre_cells(  # pylint: disable=protected-access
+        a_macro, (my, mx), step_hw, cell_pre_shape, start_axis=0
+    )
+    b_cells = _overlap_save._split_post_cells(  # pylint: disable=protected-access
+        b_macro, (my, mx), step_hw, start_axis=0
+    )
+    a_f = jnp.fft.rfftn(a_cells, s=fast_shape, axes=(-2, -1))
+    b_f = jnp.fft.rfftn(b_cells[..., ::-1, ::-1], s=fast_shape, axes=(-2, -1))
+    sab_cells = jnp.fft.irfftn(a_f * b_f, s=fast_shape, axes=(-2, -1))[
+        valid_fft_slice
+    ]
+    sab_patches = _overlap_save.separable_grid_box_sum(
+        sab_cells, (ky, kx), grid_start_axis=0
+    ).reshape((n_patches,) + lag_shape)
+
+    sb_scalar = _overlap_save.separable_grid_box_sum(
+        jnp.sum(b_cells, axis=(-2, -1)), (ky, kx), grid_start_axis=0
+    ).reshape((n_patches, 1, 1))
+    sb2_scalar = _overlap_save.separable_grid_box_sum(
+        jnp.sum(jnp.square(b_cells), axis=(-2, -1)), (ky, kx), grid_start_axis=0
+    ).reshape((n_patches, 1, 1))
+
+    a_and_a2 = jnp.stack([a_macro, jnp.square(a_macro)], axis=0)
+    sa_both_full = _overlap_save.van_herk_box_sum_nd(
+        a_and_a2, step_hw, (ky, kx), start_axis=1
+    )
+    sa_both_patches = _overlap_save.strided_windows_nd(
+        sa_both_full, (ny, nx), step_hw, lag_shape, start_axis=1
+    ).reshape((2, n_patches) + lag_shape)
+
+    xcorr_flat = _overlap_save.zncc_from_moments(
+        n_const,
+        sab_patches,
+        sa_both_patches[0],
+        sb_scalar,
+        sa_both_patches[1],
+        sb2_scalar,
+        dim=2,
+    )
+    peaks = _batched_peaks(
+        xcorr_flat,
+        (ey, ex),
+        min_distance=min_distance,
+        threshold_rel=threshold_rel,
+        peak_radius=peak_radius,
+        max_shift=max_shift_hw,
+    )
+    # [n_patches, 4] -> [4, ny, nx]
+    return None, jnp.transpose(peaks.reshape(ny, nx, 4), (2, 0, 1))
+
+  _, flows_z = jax.lax.scan(_pair_step, None, (pre_slices, post_all))
+  # [Z - z_stride, 4, ny, nx] -> [4, Z - z_stride, ny, nx]
+  return jnp.transpose(flows_z, (1, 0, 2, 3))
+
+
+def flow_field_z_stack_fast_jax(
+    image_stack: Array,
+    patch_size: int | Sequence[int] = (64, 64),
+    step: int | Sequence[int] = (32, 32),
+    max_shift: int | Sequence[int] = 24,
+    z_stride: int = 1,
+    *,
+    min_distance: int = 2,
+    threshold_rel: float = 0.5,
+    peak_radius: int = 5,
+    return_jax_array: bool = True,
+) -> Array:
+  """Device-resident zero-host-overhead Overlap-Save Z-stack 2D flow.
+
+  Executes 1-FFT ZNCC across all `(z, z + z_stride)` pairs in a single fused
+  `jax.lax.scan` kernel with zero Python tile-bucketing overhead and zero host
+  synchronization, keeping inputs and outputs resident in device memory.
+
+  Interior patches whose extended search halo (`max_shift + max(min_distance,
+  peak_radius)`) lies within image bounds match
+  `JAXMaskedXCorrWithStatsCalculator.flow_field_z_stack`. Border patches whose
+  search halo extends outside image bounds use edge-replicated 1-FFT ZNCC
+  rather than Padfield masked boundary ZNCC.
+
+  Args:
+    image_stack: `[Z, H, W]` image stack (NumPy array or device `jax.Array`)
+    patch_size: `(py, px)` or scalar patch size (must be divisible by `step`)
+    step: `(sy, sx)` or scalar grid stride
+    max_shift: `(ry, rx)` or scalar maximum search shift in pixels
+    z_stride: positive integer Z offset between correlated sections
+    min_distance: minimum distance between correlation peaks
+    threshold_rel: relative peak height threshold
+    peak_radius: radius for peak sharpness estimation
+    return_jax_array: when True (default), returns a device `jax.Array`
+
+  Returns:
+    `[4, max(0, Z - z_stride), ny, nx]` float32 flow array `[dx, dy, sharpness,
+    ratio]`.
+  """
+  p_t = _as_int_tuple(patch_size, 2)
+  s_t = _as_int_tuple(step, 2)
+  ms_t = _as_int_tuple(max_shift, 2)
+  if any(p <= 0 for p in p_t) or any(s <= 0 for s in s_t):
+    raise ValueError(
+        f'patch_size {p_t} and step {s_t} must be strictly positive.'
+    )
+  if any(m < 0 for m in ms_t) or min_distance < 0 or peak_radius < 0:
+    raise ValueError(
+        'max_shift, min_distance, and peak_radius must be non-negative.'
+    )
+  if p_t[0] % s_t[0] != 0 or p_t[1] % s_t[1] != 0:
+    raise ValueError(
+        f'patch_size {p_t} must be divisible by step {s_t} for fast grid ZNCC.'
+    )
+  if z_stride <= 0:
+    raise ValueError(f'z_stride must be positive, got {z_stride}.')
+  stack_dev = jnp.asarray(image_stack)
+  if stack_dev.ndim != 3:
+    raise ValueError(
+        f'Expected [Z, H, W] image_stack, got shape {stack_dev.shape}.'
+    )
+  n_z, h, w = stack_dev.shape
+  n_pairs = max(0, n_z - int(z_stride))
+  ny = max(0, (h - p_t[0]) // s_t[0] + 1)
+  nx = max(0, (w - p_t[1]) // s_t[1] + 1)
+  if n_pairs == 0 or ny == 0 or nx == 0:
+    empty = jnp.empty((4, n_pairs, ny, nx), dtype=jnp.float32)
+    return empty if return_jax_array else np.asarray(empty)
+  backend = (
+      jax.default_backend()
+      if isinstance(stack_dev, jax.core.Tracer)
+      else _infer_backend(stack_dev)
+  )
+  out_dev = _z_stack_grid_zncc_jit(
+      stack_dev,
+      patch_hw=(p_t[0], p_t[1]),
+      step_hw=(s_t[0], s_t[1]),
+      max_shift_hw=(ms_t[0], ms_t[1]),
+      z_stride=int(z_stride),
+      backend=backend,
+      min_distance=int(min_distance),
+      threshold_rel=float(threshold_rel),
+      peak_radius=int(peak_radius),
+  )
+  return out_dev if return_jax_array else np.asarray(out_dev)
