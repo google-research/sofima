@@ -767,7 +767,7 @@ def _invert_dense_newton(
       np.float64,
       1e-12,
   )
-  res = ft.reduce(np.maximum, (np.abs(r) for r in res_list))
+  res = ft.reduce(np.maximum, (np.abs(r) for r in res_list))  # pyrefly: ignore[bad-specialization]
   interior = ft.reduce(
       operator.and_,
       ((c_axes[a] > 0.0) & (c_axes[a] < max_coords[a]) for a in range(dim)),

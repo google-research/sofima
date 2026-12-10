@@ -98,12 +98,12 @@ def masked_xcorr(
   if prev_mask is None:
     prev_mask = xnp.ones(prev.shape, dtype=bool)
   else:
-    prev_mask = xnp.logical_not(prev_mask)
+    prev_mask = xnp.logical_not(prev_mask)  # pyrefly: ignore[no-matching-overload]
 
   if curr_mask is None:
     curr_mask = xnp.ones(curr.shape, dtype=bool)
   else:
-    curr_mask = xnp.logical_not(curr_mask)
+    curr_mask = xnp.logical_not(curr_mask)  # pyrefly: ignore[no-matching-overload]
 
   curr_mask = curr_mask[slc]
 
