@@ -124,23 +124,17 @@ def _prepare_cv_remap_axis(
   )
 
 
-def _prepare_cv_remap(
-    coord_map: np.ndarray,
+def _build_cv_remap_grid(
+    map_hw: tuple[int, int],
     map_box: bounding_box.BoundingBox,
-    image_box: bounding_box.BoundingBox,
     out_box: bounding_box.BoundingBox,
     stride: float,
     offset: float = 0.0,
-) -> tuple[np.ndarray, _CvRemapGrid]:
-  """Converts coord_map to local coordinates and builds 1D remap tables."""
-  abs_map = map_utils.to_absolute(coord_map, stride)
-  abs_map += (
-      map_box.start[:2] * stride - image_box.start[:2] + offset
-  ).reshape(2, 1, 1, 1)
-
-  hm, wm = coord_map.shape[2], coord_map.shape[3]
+) -> _CvRemapGrid:
+  """Builds 1D separable remap gather tables for `map_hw` -> `out_box`."""
+  hm, wm = map_hw
   out_h, out_w = int(out_box.size[1]), int(out_box.size[0])
-  grid = _CvRemapGrid(
+  return _CvRemapGrid(
       out_hw=(out_h, out_w),
       x_axis=_prepare_cv_remap_axis(
           wm,
@@ -156,6 +150,24 @@ def _prepare_cv_remap(
           stride,
           (-1, 1),
       ),
+  )
+
+
+def _prepare_cv_remap(
+    coord_map: np.ndarray,
+    map_box: bounding_box.BoundingBox,
+    image_box: bounding_box.BoundingBox,
+    out_box: bounding_box.BoundingBox,
+    stride: float,
+    offset: float = 0.0,
+) -> tuple[np.ndarray, _CvRemapGrid]:
+  """Converts coord_map to local coordinates and builds 1D remap tables."""
+  abs_map = map_utils.to_absolute(coord_map, stride)
+  abs_map += (
+      map_box.start[:2] * stride - image_box.start[:2] + offset
+  ).reshape(2, 1, 1, 1)
+  grid = _build_cv_remap_grid(
+      (coord_map.shape[2], coord_map.shape[3]), map_box, out_box, stride, offset
   )
   return abs_map, grid
 
@@ -1106,9 +1118,29 @@ def _axis_to_device(
   )
 
 
+def _box_downsample_4d_jax(arr: jax.Array, factor: int) -> jax.Array:
+  """Area-averages `[B, C, H, W]` along XY by an integer `factor`."""
+  if factor <= 1:
+    return arr
+  b, c, h, w = arr.shape
+  h2 = (h // factor) * factor
+  w2 = (w // factor) * factor
+  cropped = arr[:, :, :h2, :w2].astype(jnp.float32)
+  if jnp.issubdtype(arr.dtype, jnp.floating):
+    cropped = jnp.nan_to_num(cropped, nan=0.0)
+  return cropped.reshape(
+      b, c, h2 // factor, factor, w2 // factor, factor
+  ).mean(axis=(3, 5))
+
+
 @ft.partial(
     jax.jit,
-    static_argnames=('out_hw', 'interpolation', 'target_dtype'),
+    static_argnames=(
+        'out_hw',
+        'interpolation',
+        'target_dtype',
+        'pyramid_factors',
+    ),
 )
 def _warp_subvolume_batch_jax(
     imgs_b: jax.Array,
@@ -1123,8 +1155,9 @@ def _warp_subvolume_batch_jax(
     out_hw: tuple[int, int],
     interpolation: str,
     target_dtype: np.dtype,
-) -> jax.Array:
-  """Warps a Z-batch `[B, C, H, W]` on device via per-section `lax.scan`."""
+    pyramid_factors: tuple[int, ...],
+) -> tuple[jax.Array, ...]:
+  """Warps a Z-batch `[B, C, H, W]` and computes fused XY pyramid levels."""
 
   def _upsample_ch(ch: jax.Array) -> jax.Array:
     sub = ch
@@ -1136,93 +1169,155 @@ def _warp_subvolume_batch_jax(
       sub = sub[y_idx, :] * y_w0 + sub[y_idx + 1, :] * y_w1
     return jnp.broadcast_to(sub, out_hw)
 
-  def _warp_section(_, pair):
+  def _warp_and_pyramid_section(_, pair):
     img_c, map_2 = pair
     src_x = _upsample_ch(map_2[0])
     src_y = _upsample_ch(map_2[1])
     w_1x = jax.vmap(
         lambda ch: _sample_channel_2d_jax(ch, src_x, src_y, interpolation)
     )(img_c)
-    return None, _quantize_warped_jax(w_1x, target_dtype)
+    if len(pyramid_factors) == 1 and pyramid_factors[0] == 1:
+      return None, (_quantize_warped_jax(w_1x, target_dtype),)
+
+    w_f32 = w_1x.astype(jnp.float32)[None, ...]
+    cache: dict[int, jax.Array] = {1: w_f32}
+    sec_outs: list[jax.Array] = []
+    for f in pyramid_factors:
+      if f in cache:
+        lvl = cache[f]
+      elif f % 2 == 0 and (f // 2) in cache:
+        lvl = _box_downsample_4d_jax(cache[f // 2], 2)
+        cache[f] = lvl
+      else:
+        lvl = _box_downsample_4d_jax(w_f32, f)
+        cache[f] = lvl
+      if f == 1 and interpolation == 'nearest':
+        sec_outs.append(_quantize_warped_jax(w_1x, target_dtype))
+      else:
+        sec_outs.append(_quantize_warped_jax(lvl[0], target_dtype))
+    return None, tuple(sec_outs)
 
   # Scan across Z slices so peak VRAM is bounded by a single section (~1 GiB
   # even for 64-tap Lanczos-4 on 4096x4096) while keeping the full Z-stack in
   # one compiled XLA kernel.
-  _, stacked = jax.lax.scan(_warp_section, None, (imgs_b, abs_maps_b))
-  return stacked
+  _, stacked_outs = jax.lax.scan(
+      _warp_and_pyramid_section, None, (imgs_b, abs_maps_b)
+  )
+  return tuple(stacked_outs)
 
 
-def warp_subvolume_jax(
+def _is_positive_int(val: Any) -> bool:
+  """Returns True if `val` is a positive non-bool integer."""
+  return (
+      not isinstance(val, bool)
+      and isinstance(val, (int, np.integer))
+      and int(val) > 0
+  )
+
+
+def _warp_subvolume_pyramid_single_batch_jax(
     image: np.ndarray | jax.Array,
     image_box: bounding_box.BoundingBox,
     coord_map: np.ndarray | jax.Array,
     map_box: bounding_box.BoundingBox,
     stride: float,
     out_box: bounding_box.BoundingBox,
-    interpolation: str | int | None = None,
-    offset: float = 0.0,
-    max_batch_pixels: int = 300_000_000,
-) -> np.ndarray:
-  """Warps a `[C, Z, H, W]` subvolume on JAX.
-
-  Batches active Z sections onto the accelerator (GPU), upsamples the inverse
-  coordinate map on device using the exact separable linear grid of
-  `warp_subvolume`, and resamples with Lanczos-4 / cubic / linear / nearest.
-
-  `uint64` segmentation volumes are warped natively via exact 64-bit
-  nearest-neighbor gather (split into two `uint32` channels on device) with no
-  contiguous relabeling overhead.
-
-  Note: For linear/cubic/Lanczos-4, out-of-bounds coordinates outside
-  `[0, W - 1] x [0, H - 1]` are zero-filled while kernel taps for in-bounds
-  border pixels are clamped to the image boundary (replicate), differing
-  slightly on the 1-3 px image rim from OpenCV's default `BORDER_CONSTANT=0`.
-
-  Args:
-    image: `[C, Z, H, W]` source subvolume (NumPy array or device `jax.Array`)
-    image_box: bounding box of `image`
-    coord_map: `[2, Z, hm, wm]` relative inverse coordinate map
-    map_box: bounding box of `coord_map`
-    stride: pixel stride of `coord_map`
-    out_box: target 1x bounding box to render
-    interpolation: `'lanczos'` (default for images), `'cubic'`, `'linear'`,
-      `'nearest'` (forced for `uint64`), or corresponding OpenCV `INTER_*` enum
-    offset: legacy coordinate offset (same semantics as `warp_subvolume`)
-    max_batch_pixels: maximum warped output pixels per device Z-batch
-
-  Returns:
-    Warped NumPy array of shape `[C, Z, out_h, out_w]` matching `image.dtype`.
-  """
-  orig_dtype = np.dtype(image.dtype)
-  if orig_dtype == np.int64 and not jax.config.jax_enable_x64:
-    raise ValueError(
-        'int64 warping requires jax_enable_x64=True; for 64-bit segmentation'
-        ' labels, use uint64.'
-    )
-  is_uint64 = orig_dtype == np.uint64
+    *,
+    offset: float,
+    interp_name: str,
+    orig_dtype: np.dtype,
+    factors: tuple[int, ...],
+    return_jax_array: bool,
+) -> dict[int, Any]:
+  """Fast device-resident single-batch path skipping host staging/NaN scans."""
   n_ch, n_z = int(image.shape[0]), int(out_box.size[2])
   out_h, out_w = int(out_box.size[1]), int(out_box.size[0])
-  if (
-      n_ch == 0
-      or n_z == 0
-      or out_h == 0
-      or out_w == 0
-      or int(image.shape[1]) == 0
-      or int(image.shape[2]) == 0
-      or int(image.shape[3]) == 0
-  ):
-    return np.zeros((n_ch, n_z, out_h, out_w), dtype=orig_dtype)
+  hm, wm = int(coord_map.shape[2]), int(coord_map.shape[3])
+  grid = _build_cv_remap_grid((hm, wm), map_box, out_box, stride, offset)
+  y_sl = slice(None) if grid.y_axis is None else grid.y_axis.sl
+  x_sl = slice(None) if grid.x_axis is None else grid.x_axis.sl
 
-  interp_name = _normalize_jax_interpolation(interpolation, is_uint64)
+  cm_dev = jnp.asarray(coord_map, dtype=jnp.float32)
+  gy_m = jnp.arange(hm, dtype=jnp.float32)[None, :, None] * float(stride)
+  gx_m = jnp.arange(wm, dtype=jnp.float32)[None, None, :] * float(stride)
+  off_x = float(map_box.start[0] * stride - image_box.start[0] + offset)
+  off_y = float(map_box.start[1] * stride - image_box.start[1] + offset)
+  abs_x = cm_dev[0] + gx_m + off_x
+  abs_y = cm_dev[1] + gy_m + off_y
+  abs_sub_dev = jnp.stack(
+      [abs_x[:, y_sl, x_sl], abs_y[:, y_sl, x_sl]], axis=1
+  )
+
+  if isinstance(image, jax.Array):
+    imgs_dev = jnp.transpose(image, (1, 0, 2, 3))
+  elif n_ch == 1:
+    imgs_dev = jnp.asarray(
+        np.asarray(image).reshape(n_z, 1, image.shape[2], image.shape[3])
+    )
+  else:
+    imgs_dev = jnp.transpose(jnp.asarray(image), (1, 0, 2, 3))
+
+  x_idx_dev, x_w0_dev, x_w1_dev = _axis_to_device(grid.x_axis)
+  y_idx_dev, y_w0_dev, y_w1_dev = _axis_to_device(grid.y_axis)
+  res_dev = _warp_subvolume_batch_jax(
+      imgs_dev,
+      abs_sub_dev,
+      x_idx_dev,
+      x_w0_dev,
+      x_w1_dev,
+      y_idx_dev,
+      y_w0_dev,
+      y_w1_dev,
+      out_hw=(out_h, out_w),
+      interpolation=interp_name,
+      target_dtype=orig_dtype,
+      pyramid_factors=factors,
+  )
+  res_czhw = tuple(jnp.transpose(r, (1, 0, 2, 3)) for r in res_dev)
+  if return_jax_array:
+    return {f: r for f, r in zip(factors, res_czhw)}
+  res_np_tuple = jax.device_get(res_czhw)
+  return {
+      f: np.asarray(r, dtype=orig_dtype)
+      for f, r in zip(factors, res_np_tuple)
+  }
+
+
+def _warp_subvolume_pyramid_chunked_jax(
+    image: np.ndarray | jax.Array,
+    image_box: bounding_box.BoundingBox,
+    coord_map: np.ndarray | jax.Array,
+    map_box: bounding_box.BoundingBox,
+    stride: float,
+    out_box: bounding_box.BoundingBox,
+    *,
+    offset: float,
+    interp_name: str,
+    orig_dtype: np.dtype,
+    is_uint64: bool,
+    factors: tuple[int, ...],
+    max_batch_pixels: int,
+    px_per_sec: int,
+    return_jax_array: bool,
+) -> dict[int, Any]:
+  """Host-staged multi-batch / uint64 / mismatched-Z JAX warping path."""
+  n_ch, n_z = int(image.shape[0]), int(out_box.size[2])
+  out_h, out_w = int(out_box.size[1]), int(out_box.size[0])
   coord_map_np = np.asarray(coord_map)
   image_np = np.asarray(image)
-  output = np.zeros((n_ch, n_z, out_h, out_w), dtype=orig_dtype)
-
+  outputs: dict[int, np.ndarray] = {
+      f: np.zeros((n_ch, n_z, out_h // f, out_w // f), dtype=orig_dtype)
+      for f in factors
+  }
   all_nan_z = np.all(np.isnan(coord_map_np), axis=(0, 2, 3))
   z_lim = min(int(image_np.shape[1]), int(coord_map_np.shape[1]), n_z)
   active_zs = [z for z in range(z_lim) if not all_nan_z[z]]
   if not active_zs:
-    return output
+    return (
+        {f: jnp.asarray(v) for f, v in outputs.items()}
+        if return_jax_array
+        else outputs
+    )
 
   abs_map, grid = _prepare_cv_remap(
       coord_map_np, map_box, image_box, out_box, stride, offset
@@ -1255,8 +1350,6 @@ def warp_subvolume_jax(
     img_zchw = np.transpose(image_np, (1, 0, 2, 3))
     work_dtype = np.dtype(orig_dtype)
 
-  eff_ch = n_ch * 2 if is_uint64 else n_ch
-  px_per_sec = max(out_h * out_w * eff_ch, 1)
   eff_bs = max(1, min(len(active_zs), max_batch_pixels // px_per_sec))
 
   for st in range(0, len(active_zs), eff_bs):
@@ -1281,21 +1374,228 @@ def warp_subvolume_jax(
         out_hw=(out_h, out_w),
         interpolation=interp_name,
         target_dtype=work_dtype,
+        pyramid_factors=factors,
     )
-    valid_b = np.asarray(jax.device_get(res_dev[:c_len]))
-    if is_uint64:
-      valid_b = (
-          np.ascontiguousarray(
-              np.transpose(
-                  valid_b.reshape(c_len, n_ch, 2, out_h, out_w),
-                  (1, 0, 3, 4, 2),
-              )
-          )
-          .view(np.uint64)
-          .reshape(n_ch, c_len, out_h, out_w)
-      )
-      output[:, chunk_zs, :, :] = valid_b
-    else:
-      output[:, chunk_zs, :, :] = np.transpose(valid_b, (1, 0, 2, 3))
+    res_np_tuple = jax.device_get(tuple(r[:c_len] for r in res_dev))
+    for f, res_b in zip(factors, res_np_tuple):
+      valid_b = np.asarray(res_b)
+      if is_uint64:
+        valid_b = (
+            np.ascontiguousarray(
+                np.transpose(
+                    valid_b.reshape(c_len, n_ch, 2, out_h, out_w),
+                    (1, 0, 3, 4, 2),
+                )
+            )
+            .view(np.uint64)
+            .reshape(n_ch, c_len, out_h, out_w)
+        )
+        outputs[f][:, chunk_zs, :, :] = valid_b
+      else:
+        outputs[f][:, chunk_zs, :, :] = np.transpose(valid_b, (1, 0, 2, 3))
 
-  return output
+  if return_jax_array:
+    return {f: jnp.asarray(v) for f, v in outputs.items()}
+  return outputs
+
+
+def warp_subvolume_pyramid_jax(
+    image: np.ndarray | jax.Array,
+    image_box: bounding_box.BoundingBox,
+    coord_map: np.ndarray | jax.Array,
+    map_box: bounding_box.BoundingBox,
+    stride: float,
+    out_box: bounding_box.BoundingBox,
+    interpolation: str | int | None = None,
+    offset: float = 0.0,
+    pyramid_factors: Sequence[int] = (1,),
+    max_batch_pixels: int = 300_000_000,
+    return_jax_array: bool = False,
+) -> dict[int, Any]:
+  """Warps a `[C, Z, H, W]` subvolume on JAX and generates fused XY mipmaps.
+
+  Batches active Z sections onto the accelerator (GPU), upsamples the inverse
+  coordinate map on device using the exact separable linear grid of
+  `warp_subvolume`, resamples with Lanczos-4 / cubic / linear / nearest, and
+  computes all requested XY box-averaged pyramid levels directly in device
+  memory before D2H transfer.
+
+  `uint64` segmentation volumes are warped natively via exact 64-bit
+  nearest-neighbor gather (split into two `uint32` channels on device) with no
+  contiguous relabeling overhead.
+
+  Note: For linear/cubic/Lanczos-4, out-of-bounds coordinates outside
+  `[0, W - 1] x [0, H - 1]` are zero-filled while kernel taps for in-bounds
+  border pixels are clamped to the image boundary (replicate), differing
+  slightly on the 1-3 px image rim from OpenCV's default `BORDER_CONSTANT=0`.
+
+  Args:
+    image: `[C, Z, H, W]` source subvolume (NumPy array or device `jax.Array`)
+    image_box: bounding box of `image`
+    coord_map: `[2, Z, hm, wm]` relative inverse coordinate map
+    map_box: bounding box of `coord_map`
+    stride: pixel stride of `coord_map`
+    out_box: target 1x bounding box to render
+    interpolation: `'lanczos'` (default for images), `'cubic'`, `'linear'`,
+      `'nearest'` (forced for `uint64`), or corresponding OpenCV `INTER_*` enum
+    offset: legacy coordinate offset (same semantics as `warp_subvolume`)
+    pyramid_factors: positive integer XY box-downsampling factors to produce in
+      VRAM (e.g. `(1, 2, 4, 8)` or `(4,)`)
+    max_batch_pixels: maximum warped output pixels per device Z-batch
+    return_jax_array: when True, returns device `jax.Array`s (avoiding D2H
+      copies on the single-batch device-resident fast path; multi-batch,
+      `uint64`, and mismatched-Z fallback paths stage batches on host)
+
+  Returns:
+    dict mapping each factor `f` in `pyramid_factors` to a `[C, Z, H//f, W//f]`
+    array matching `image.dtype`.
+  """
+  raw_factors = tuple(pyramid_factors)
+  if not raw_factors or not all(_is_positive_int(f) for f in raw_factors):
+    raise ValueError(
+        'pyramid_factors must contain positive integers, got'
+        f' {raw_factors!r}.'
+    )
+  factors = tuple(int(f) for f in raw_factors)
+  orig_dtype = np.dtype(image.dtype)
+  if orig_dtype == np.int64 and not jax.config.jax_enable_x64:
+    raise ValueError(
+        'int64 warping requires jax_enable_x64=True; for 64-bit segmentation'
+        ' labels, use uint64.'
+    )
+  is_uint64 = orig_dtype == np.uint64
+  if is_uint64 and any(f != 1 for f in factors):
+    raise NotImplementedError(
+        'Area-averaged downsampling is not supported for uint64 segmentation.'
+    )
+  if is_uint64 and return_jax_array and not jax.config.jax_enable_x64:
+    raise ValueError(
+        'return_jax_array=True with uint64 requires jax_enable_x64=True;'
+        ' otherwise JAX would silently truncate 64-bit IDs to uint32.'
+    )
+
+  n_ch, n_z = int(image.shape[0]), int(out_box.size[2])
+  out_h, out_w = int(out_box.size[1]), int(out_box.size[0])
+  if (
+      n_ch == 0
+      or n_z == 0
+      or out_h == 0
+      or out_w == 0
+      or int(image.shape[1]) == 0
+      or int(image.shape[2]) == 0
+      or int(image.shape[3]) == 0
+  ):
+    empty = {
+        f: np.zeros((n_ch, n_z, out_h // f, out_w // f), dtype=orig_dtype)
+        for f in factors
+    }
+    return (
+        {f: jnp.asarray(v) for f, v in empty.items()}
+        if return_jax_array
+        else empty
+    )
+
+  interp_name = _normalize_jax_interpolation(interpolation, is_uint64)
+
+  # Fast device-resident single-batch path: skips CPU np.zeros allocation,
+  # fancy-index copies, and host NaN scans when inputs are already on device
+  # or fit cleanly in one batch with C=1.
+  eff_ch = n_ch * 2 if is_uint64 else n_ch
+  px_per_sec = max(out_h * out_w * eff_ch, 1)
+  eff_bs = max(1, min(n_z, max_batch_pixels // px_per_sec))
+
+  use_fast_single_batch = (
+      not is_uint64
+      and eff_bs >= n_z
+      and int(image.shape[1]) == n_z
+      and int(coord_map.shape[1]) == n_z
+      and (
+          isinstance(coord_map, jax.Array)
+          or isinstance(image, jax.Array)
+          or n_ch == 1
+      )
+  )
+  if use_fast_single_batch:
+    return _warp_subvolume_pyramid_single_batch_jax(
+        image,
+        image_box,
+        coord_map,
+        map_box,
+        stride,
+        out_box,
+        offset=offset,
+        interp_name=interp_name,
+        orig_dtype=orig_dtype,
+        factors=factors,
+        return_jax_array=return_jax_array,
+    )
+  return _warp_subvolume_pyramid_chunked_jax(
+      image,
+      image_box,
+      coord_map,
+      map_box,
+      stride,
+      out_box,
+      offset=offset,
+      interp_name=interp_name,
+      orig_dtype=orig_dtype,
+      is_uint64=is_uint64,
+      factors=factors,
+      max_batch_pixels=max_batch_pixels,
+      px_per_sec=px_per_sec,
+      return_jax_array=return_jax_array,
+  )
+
+
+def warp_subvolume_jax(
+    image: np.ndarray | jax.Array,
+    image_box: bounding_box.BoundingBox,
+    coord_map: np.ndarray | jax.Array,
+    map_box: bounding_box.BoundingBox,
+    stride: float,
+    out_box: bounding_box.BoundingBox,
+    interpolation: str | int | None = None,
+    offset: float = 0.0,
+    downsample: int = 1,
+    max_batch_pixels: int = 300_000_000,
+    return_jax_array: bool = False,
+) -> Any:
+  """Warps a `[C, Z, H, W]` subvolume on JAX with optional fused downsampling.
+
+  Args:
+    image: `[C, Z, H, W]` source subvolume (NumPy array or device `jax.Array`)
+    image_box: bounding box of `image`
+    coord_map: `[2, Z, hm, wm]` relative inverse coordinate map
+    map_box: bounding box of `coord_map`
+    stride: pixel stride of `coord_map`
+    out_box: target 1x bounding box to warp before optional `downsample`
+    interpolation: `'lanczos'`, `'cubic'`, `'linear'`, `'nearest'`, or OpenCV
+      `INTER_*` enum
+    offset: legacy coordinate offset
+    downsample: integer XY box-downsampling factor fused in VRAM before D2H
+    max_batch_pixels: maximum warped output pixels per device Z-batch
+    return_jax_array: when True, returns a device `jax.Array` (avoiding D2H
+      copies on the single-batch device-resident fast path; multi-batch,
+      `uint64`, and mismatched-Z fallback paths stage batches on host)
+
+  Returns:
+    Warped array of shape `[C, Z, out_h // downsample, out_w // downsample]`.
+  """
+  if not _is_positive_int(downsample):
+    raise ValueError(
+        f'downsample must be a positive integer, got {downsample!r}.'
+    )
+  ds = int(downsample)
+  return warp_subvolume_pyramid_jax(
+      image,
+      image_box,
+      coord_map,
+      map_box,
+      stride,
+      out_box,
+      interpolation=interpolation,
+      offset=offset,
+      pyramid_factors=(ds,),
+      max_batch_pixels=max_batch_pixels,
+      return_jax_array=return_jax_array,
+  )[ds]

@@ -15,6 +15,7 @@
 
 """Tests for warp."""
 
+from typing import Any
 from unittest import mock
 from absl.testing import absltest
 from connectomics.common import bounding_box
@@ -732,7 +733,7 @@ class WarpTest(absltest.TestCase):
       self.assertGreater(overlap_val, 100)
       self.assertLess(overlap_val, 200)
 
-  def test_warp_subvolume_jax_matches_cpu(self):
+  def test_warp_subvolume_jax_matches_cpu_and_fused_pyramid(self):
     rng = np.random.default_rng(77)
     yy, xx = np.mgrid[:96, :112].astype(np.float32)
     base_img = (
@@ -786,6 +787,27 @@ class WarpTest(absltest.TestCase):
         )
         self.assertLess(mae, 1.5)
 
+    # Fused XY pyramid matches box-averaged 1x output.
+    pyr = warp.warp_subvolume_pyramid_jax(
+        image,
+        image_box,
+        coord_map,
+        map_box,
+        stride,
+        out_box,
+        interpolation='lanczos',
+        pyramid_factors=(1, 2, 4),
+    )
+    self.assertEqual(pyr[1].shape, (1, 3, 64, 80))
+    self.assertEqual(pyr[2].shape, (1, 3, 32, 40))
+    self.assertEqual(pyr[4].shape, (1, 3, 16, 20))
+    ref_2x = (
+        pyr[1].reshape(1, 3, 32, 2, 40, 2).astype(np.float32).mean(axis=(3, 5))
+    )
+    np.testing.assert_allclose(
+        pyr[2].astype(np.float32), np.rint(ref_2x), atol=1.0
+    )
+
     # Native 64-bit segmentation warping preserves large > 2^32 IDs exactly.
     seg = np.full((1, 2, 64, 80), np.uint64(1 << 40), dtype=np.uint64)
     seg[0, :, 16:48, 20:60] = np.uint64((1 << 42) + 123456789)
@@ -804,7 +826,19 @@ class WarpTest(absltest.TestCase):
     self.assertEqual(seg_jax.dtype, np.uint64)
     np.testing.assert_array_equal(seg_jax, seg_cpu)
 
-  def test_warp_subvolume_jax_edges_and_multibatch(self):
+    # return_jax_array=True on uint64 raises under jax_enable_x64=False.
+    with self.assertRaises(ValueError):
+      warp.warp_subvolume_jax(
+          seg,
+          seg_box,
+          seg_cmap,
+          seg_map_box,
+          8.0,
+          seg_out_box,
+          return_jax_array=True,
+      )
+
+  def test_warp_subvolume_jax_edges_multibatch_and_return_jax_array(self):
     rng = np.random.default_rng(88)
     image = rng.integers(20, 230, size=(1, 4, 64, 80), dtype=np.uint8)
     image_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(80, 64, 4))
@@ -829,6 +863,21 @@ class WarpTest(absltest.TestCase):
     )
     np.testing.assert_array_equal(chunked, full)
     np.testing.assert_array_equal(chunked[:, 2], 0)
+
+    # return_jax_array=True returns device arrays matching host output.
+    dev_out = warp.warp_subvolume_jax(
+        image,
+        image_box,
+        cmap,
+        map_box,
+        8.0,
+        out_box,
+        interpolation='linear',
+        return_jax_array=True,
+    )
+    self.assertEqual(dev_out.shape, full.shape)
+    self.assertEqual(dev_out.dtype, full.dtype)
+    np.testing.assert_array_equal(np.asarray(dev_out), full)
 
     # All-NaN coord_map returns zeros without device failure.
     nan_cmap = np.full_like(cmap, np.nan)
@@ -858,6 +907,59 @@ class WarpTest(absltest.TestCase):
     self.assertEqual(short_out.shape, (1, 4, 48, 64))
     np.testing.assert_array_equal(short_out[:, :2], full[:, :2])
     np.testing.assert_array_equal(short_out[:, 2:], 0)
+
+    # Single-batch fast path preserves float64 host dtype (matching slow path).
+    f64_img = image.astype(np.float64)
+    f64_fast = warp.warp_subvolume_jax(
+        f64_img, image_box, cmap, map_box, 8.0, out_box, interpolation='linear'
+    )
+    f64_slow = warp.warp_subvolume_jax(
+        f64_img,
+        image_box,
+        cmap,
+        map_box,
+        8.0,
+        out_box,
+        interpolation='linear',
+        max_batch_pixels=64 * 48,
+    )
+    self.assertEqual(f64_fast.dtype, np.float64)
+    self.assertEqual(f64_slow.dtype, np.float64)
+    np.testing.assert_allclose(f64_fast, f64_slow, rtol=1e-6, atol=1e-6)
+
+    # Invalid downsample / pyramid_factors (non-positive, float, bool) raise.
+    bad_factors: tuple[Any, ...] = (0, -2, 1.5, True)
+    for bad_ds in bad_factors:
+      with self.assertRaises(ValueError):
+        warp.warp_subvolume_jax(
+            image, image_box, cmap, map_box, 8.0, out_box, downsample=bad_ds
+        )
+      with self.assertRaises(ValueError):
+        warp.warp_subvolume_pyramid_jax(
+            image,
+            image_box,
+            cmap,
+            map_box,
+            8.0,
+            out_box,
+            pyramid_factors=(bad_ds,),
+        )
+    with self.assertRaises(ValueError):
+      warp.warp_subvolume_pyramid_jax(
+          image, image_box, cmap, map_box, 8.0, out_box, pyramid_factors=()
+      )
+    # NumPy integer factors are accepted.
+    np_factor: Any = np.int64(2)
+    np_ds_out = warp.warp_subvolume_jax(
+        image,
+        image_box,
+        cmap,
+        map_box,
+        8.0,
+        out_box,
+        downsample=np_factor,
+    )
+    self.assertEqual(np_ds_out.shape, (1, 4, 24, 32))
 
   def test_warp_subvolume_jax_backend_dispatch_and_validation(self):
     yy, xx = np.mgrid[:32, :32].astype(np.float32)
