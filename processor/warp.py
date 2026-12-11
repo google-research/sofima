@@ -23,7 +23,6 @@ from absl import logging
 from connectomics.common import bounding_box
 from connectomics.common import box_generator
 from connectomics.common import file
-from connectomics.common import geom_utils
 from connectomics.common import utils
 from connectomics.volume import mask as mask_lib
 from connectomics.volume import metadata
@@ -368,6 +367,18 @@ class StitchAndRender3dTiles(subvolume_processor.SubvolumeProcessor):
     return self.crop_box_and_data(box, ret[None, ...])
 
 
+_MAX_JAX_BATCH_PIXELS = 256_000_000
+
+
+def _slice_box_z(
+    box: bounding_box.BoundingBox, z_start: int, z_end: int
+) -> bounding_box.BoundingBox:
+  return bounding_box.BoundingBox(
+      start=(box.start[0], box.start[1], z_start),
+      size=(box.size[0], box.size[1], z_end - z_start),
+  )
+
+
 class WarpByMap(subvolume_processor.SubvolumeProcessor):
   """Warps data according to an inverse coordinate map.
 
@@ -409,6 +420,9 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
       source_cache_bytes: max. number of bytes to use for the raw data chunk
         cache; it is recommended for the buffer to be large enough to hold a
         single layer of chunks covering the complete subvolume laterally
+      use_jax: whether to use JAX-accelerated warping and fused XY downsampling;
+        when None (default), auto-enables JAX when a GPU backend is active
+        (`warp.is_gpu_backend()`)
     """
 
     # TODO(blakely): Convert stride to Sequence[float]
@@ -423,6 +437,7 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
     offset: float = 0.0
     mask_configs: str | mask_lib.MaskConfigs | None = None
     source_cache_bytes: int = int(1e9)
+    use_jax: bool | None = None
 
   def __init__(
       self,
@@ -439,6 +454,7 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
     self._scale = config.map_scale
     self._interpolation = config.interpolation
     self._data_volinfo = config.data_volinfo
+    self._use_jax = config.use_jax
 
     # TODO(blakely): Convert these to dataclasses.
     def _get_specs(specs):
@@ -467,6 +483,11 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
         mask_configs = self._get_mask_configs(config.mask_configs)
       self._mask_configs = mask_configs
 
+  def _warp_backend(self) -> str:
+    if self._use_jax is None:
+      return 'jax' if warp.is_gpu_backend() else 'cpu'
+    return 'jax' if self._use_jax else 'cpu'
+
   def _load_and_warp(
       self,
       data_box: bounding_box.BoundingBox,
@@ -474,6 +495,9 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
       map_data: np.ndarray,
       map_box: bounding_box.BoundingBox,
       out_box: bounding_box.BoundingBox,
+      *,
+      backend: str = 'cpu',
+      downsample: int = 1,
   ) -> np.ndarray | None:
     """Produces warped data for 'out_box'."""
     data = data_vol[data_box.to_slice4d()]
@@ -496,6 +520,8 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
         out_box,
         self._interpolation,
         self._offset,
+        backend=backend,
+        downsample=downsample,
     )
 
   def _get_map_for_box(
@@ -525,24 +551,61 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
 
     return map_box, rel_map
 
-  def _generate_boxes_to_warp(self, data_vol, box: bounding_box.BoundingBox):
+  def _generate_boxes_to_warp(
+      self,
+      data_vol,
+      box: bounding_box.BoundingBox,
+      *,
+      max_pixels: int | None = None,
+  ):
     """Generates work items for which to perform warping."""
     map_box, rel_map = self._get_map_for_box(box)
-    if map_box is None or np.any(map_box.size == 0):
+    if map_box is None or rel_map is None or np.any(map_box.size == 0):
       logging.debug('No map found for %r.', box)
       return
 
-    data_box = map_utils.outer_box(rel_map, map_box, self._source_stride, 1)  # pyrefly: ignore[bad-argument-type]
+    data_box = map_utils.outer_box(rel_map, map_box, self._source_stride, 1)
     data_box = data_vol.clip_box_to_volume(data_box)
     if data_box is None or np.any(data_box.size == 0):
       logging.debug('Data out of bounds for map: %r.', map_box)
       return
 
+    # Intersect Z across box, map_box, and data_box so Z-clipped multi-section
+    # subvolumes stay Z-aligned without silent Z shifts.
+    z_start = int(max(box.start[2], map_box.start[2], data_box.start[2]))
+    z_end = int(min(box.end[2], map_box.end[2], data_box.end[2]))
+    if z_start >= z_end:
+      return
+    if z_start != box.start[2] or z_end != box.end[2]:
+      box = _slice_box_z(box, z_start, z_end)
+    if z_start != map_box.start[2] or z_end != map_box.end[2]:
+      rel_map = rel_map[
+          :, z_start - map_box.start[2] : z_end - map_box.start[2]
+      ]
+      map_box = _slice_box_z(map_box, z_start, z_end)
+    if z_start != data_box.start[2] or z_end != data_box.end[2]:
+      data_box = _slice_box_z(data_box, z_start, z_end)
+
     # 32k is the max input size supported by OpenCV's remap() function
-    # used in warp.warp_subvolume. If the input is smaller, we can generate
-    # output for 'box' directly.
-    if np.all(data_box.size < 2**15):
+    # used in warp.warp_subvolume; multi-Z JAX batches are also capped to
+    # `max_pixels` to bound host/device memory.
+    fits_xy = bool(np.all(data_box.size < 2**15))
+    fits_pixels = (
+        max_pixels is None
+        or box.size[2] == 1
+        or int(np.prod(data_box.size)) <= max_pixels
+    )
+    if fits_xy and fits_pixels:
       yield box, data_box, rel_map, map_box
+      return
+
+    # If a multi-Z batch is too large, split along Z and recurse section-wise.
+    if box.size[2] > 1:
+      for z in range(box.size[2]):
+        curr_box = _slice_box_z(
+            box, int(box.start[2]) + z, int(box.start[2]) + z + 1
+        )
+        yield from self._generate_boxes_to_warp(data_vol, curr_box)
       return
 
     # Bail out if the output box is small, yet the input data remains large.
@@ -597,50 +660,39 @@ class WarpByMap(subvolume_processor.SubvolumeProcessor):
     )
     del input_ndarray
 
-    # Warp data section-wise.
-    for z in range(warped.shape[1]):
-      curr_box = bounding_box.BoundingBox(
-          start=box.start + [0, 0, z], size=[box.size[0], box.size[1], 1]  # pyrefly: ignore[bad-argument-type]
-      )
-      logging.debug('warping z=%d', z)
+    backend = self._warp_backend()
+    ds_xy = int(self._downsample[0])
 
+    if backend == 'jax':
+      seed_boxes = (box,)
+      max_pixels = _MAX_JAX_BATCH_PIXELS
+    else:
+      seed_boxes = tuple(
+          _slice_box_z(box, int(box.start[2]) + z, int(box.start[2]) + z + 1)
+          for z in range(warped.shape[1])
+      )
+      max_pixels = None
+
+    for seed_box in seed_boxes:
       for out_box, data_box, map_data, map_box in self._generate_boxes_to_warp(
-          data_vol, curr_box
+          data_vol, seed_box, max_pixels=max_pixels
       ):
         logging.debug('warp %r -> %r via map %r', data_box, out_box, map_box)
         warp_box = out_box.scale(self._downsample)
-        warped_sec = self._load_and_warp(
-            data_box, data_vol, map_data, map_box, warp_box
+        warped_chunk = self._load_and_warp(
+            data_box,
+            data_vol,
+            map_data,
+            map_box,
+            warp_box,
+            backend=backend,
+            downsample=ds_xy,
         )
-        if warped_sec is None:
+        if warped_chunk is None:
           continue
-        if warp_box != out_box:
-          downsampled = []
-
-          # Cast to a wider type to eliminate overflow or reduce precision
-          # loss in integral image computation.
-          if warped_sec.dtype in (np.uint8, np.uint32):
-            warped_sec = warped_sec.astype(np.int64)
-          elif warped_sec.dtype == np.float32:
-            warped_sec = warped_sec.astype(np.float64)
-            warped_sec = np.nan_to_num(warped_sec)
-          else:
-            raise NotImplementedError(
-                f'Downsampling of {warped_sec.dtype} not supported.'
-            )
-
-          for chan in range(warped_sec.shape[0]):
-            svt = geom_utils.integral_image(warped_sec[chan, ...])
-            down_box, down_data = geom_utils.downsample_area(
-                svt, warp_box, self._downsample, warped.dtype
-            )
-            downsampled.append(down_data)
-          write_box = down_box.translate(-box.start)  # pyrefly: ignore[bad-argument-type]
-          warped[write_box.to_slice4d()] = np.concatenate(
-              downsampled, axis=0
-          ).astype(warped.dtype)
-        else:
-          write_box = out_box.translate(-box.start)
-          warped[write_box.to_slice4d()] = warped_sec
+        write_box = out_box.translate(-box.start)
+        warped[write_box.to_slice4d()] = warped_chunk.astype(
+            warped.dtype, copy=False
+        )
 
     return [self.crop_box_and_data(box, warped)]

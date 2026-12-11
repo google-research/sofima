@@ -202,6 +202,47 @@ def _compute_cv_remap_tables(
   )
 
 
+def _validate_downsample(downsample: int) -> int:
+  if not _is_positive_int(downsample):
+    raise ValueError(
+        f'downsample must be a positive integer, got {downsample!r}.'
+    )
+  return int(downsample)
+
+
+def _validate_cpu_downsample_dtype(dtype: np.dtype) -> None:
+  dtype = np.dtype(dtype)
+  if dtype in (np.uint64, np.int64) or not (
+      np.issubdtype(dtype, np.integer) or np.issubdtype(dtype, np.floating)
+  ):
+    raise NotImplementedError(f'Downsampling of {dtype} not supported.')
+
+
+def _downsample_xy_cpu(warped: np.ndarray, downsample: int) -> np.ndarray:
+  """Area-averages `[C, Z, H, W]` warped data in XY by `downsample`."""
+  orig_dtype = warped.dtype
+  _validate_cpu_downsample_dtype(orig_dtype)
+
+  c, z, h, w = warped.shape
+  out_h = h // downsample
+  out_w = w // downsample
+  if c == 0 or z == 0 or out_h == 0 or out_w == 0:
+    return np.zeros((c, z, out_h, out_w), dtype=orig_dtype)
+
+  cropped = warped[:, :, : out_h * downsample, : out_w * downsample]
+  if np.issubdtype(orig_dtype, np.floating):
+    blocks = np.nan_to_num(cropped, nan=0.0).reshape(
+        c, z, out_h, downsample, out_w, downsample
+    )
+    return blocks.mean(axis=(3, 5), dtype=np.float64).astype(
+        orig_dtype, copy=False
+    )
+
+  blocks = cropped.reshape(c, z, out_h, downsample, out_w, downsample)
+  mean = blocks.sum(axis=(3, 5), dtype=np.int64) / (downsample * downsample)
+  return np.round(mean).astype(orig_dtype)
+
+
 def warp_subvolume(
     image: np.ndarray,
     image_box: bounding_box.BoundingBox,
@@ -213,6 +254,7 @@ def warp_subvolume(
     offset: float = 0.0,
     parallelism: int = 1,
     backend: str = 'cpu',
+    downsample: int = 1,
 ) -> np.ndarray:
   """Warps a subvolume of data according to a coordinate map.
 
@@ -236,10 +278,13 @@ def warp_subvolume(
     parallelism: number of threads to use for warping sections
     backend: execution backend: `'cpu'` (OpenCV `cv.remap`, default), `'jax'`
       (batched JAX resampling), or `'auto'` (`'jax'` on GPU, `'cpu'` otherwise)
+    downsample: integer XY area-averaging downsampling factor applied after
+      warping (fused in VRAM on the JAX backend)
 
   Returns:
-    warped image covering 'out_box'
+    warped image covering 'out_box' (downsampled in XY by `downsample`)
   """
+  ds = _validate_downsample(downsample)
   if backend == 'jax' or (backend == 'auto' and is_gpu_backend()):
     return warp_subvolume_jax(
         image,
@@ -250,6 +295,7 @@ def warp_subvolume(
         out_box,
         interpolation=interpolation,
         offset=offset,
+        downsample=ds,
     )
   if backend not in ('cpu', 'auto'):
     raise ValueError(
@@ -257,14 +303,26 @@ def warp_subvolume(
     )
 
   orig_dtype = image.dtype
+  if ds > 1:
+    _validate_cpu_downsample_dtype(orig_dtype)
+
   warped_shape = [image.shape[0]] + list(out_box.size[::-1])
+  if ds > 1:
+    out_shape = [
+        warped_shape[0],
+        warped_shape[1],
+        warped_shape[2] // ds,
+        warped_shape[3] // ds,
+    ]
+  else:
+    out_shape = warped_shape
   if 0 in warped_shape:
-    return np.zeros(shape=warped_shape, dtype=orig_dtype)
+    return np.zeros(shape=out_shape, dtype=orig_dtype)
 
   all_nan_z = np.all(np.isnan(coord_map), axis=(0, 2, 3))
   active_zs = [z for z in range(image.shape[1]) if not all_nan_z[z]]
   if not active_zs:
-    return np.zeros(shape=warped_shape, dtype=orig_dtype)
+    return np.zeros(shape=out_shape, dtype=orig_dtype)
 
   # Segmentation warping.
   if orig_dtype == np.uint64:
@@ -313,6 +371,8 @@ def warp_subvolume(
   else:
     warped = warped.astype(orig_dtype, copy=False)
 
+  if ds > 1:
+    return _downsample_xy_cpu(warped, ds)
   return warped
 
 
@@ -1581,11 +1641,7 @@ def warp_subvolume_jax(
   Returns:
     Warped array of shape `[C, Z, out_h // downsample, out_w // downsample]`.
   """
-  if not _is_positive_int(downsample):
-    raise ValueError(
-        f'downsample must be a positive integer, got {downsample!r}.'
-    )
-  ds = int(downsample)
+  ds = _validate_downsample(downsample)
   return warp_subvolume_pyramid_jax(
       image,
       image_box,

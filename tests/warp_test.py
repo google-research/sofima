@@ -1065,6 +1065,354 @@ class WarpTest(absltest.TestCase):
         self.assertEqual(hi_out.dtype, dt)
         self.assertTrue(np.all(hi_out[sl] > max_val // 2))
 
+  def test_warp_by_map_processor_use_jax_parity_and_z_clipping(self):
+    class _InMemoryVol:
+
+      def __init__(self, data: np.ndarray, vol_box: bounding_box.BoundingBox):
+        self._data = data
+        self._box = vol_box
+
+      def clip_box_to_volume(self, box: bounding_box.BoundingBox):
+        return self._box.intersection(box)
+
+      def __getitem__(self, sl):
+        c_sl, z_sl, y_sl, x_sl = sl
+        sx, sy, sz = self._box.start
+        return self._data[
+            c_sl,
+            slice(z_sl.start - sz, z_sl.stop - sz),
+            slice(y_sl.start - sy, y_sl.stop - sy),
+            slice(x_sl.start - sx, x_sl.stop - sx),
+        ].copy()
+
+    class _TestWarpByMap(warp_processor.WarpByMap):
+
+      def __init__(self, cfg, vols, mask_fn=None):
+        super().__init__(cfg)
+        self._vols = vols
+        self._mask_fn = mask_fn
+
+      def _open_volume(self, path):
+        return self._vols[path]
+
+      def _get_mask_configs(self, mask_configs):
+        return mask_configs
+
+      def _build_mask(self, mask_configs, box):
+        del mask_configs
+        assert self._mask_fn is not None
+        return self._mask_fn(box)
+
+    rng = np.random.default_rng(99)
+    yy, xx = np.mgrid[:64, :64].astype(np.float32)
+    base = 120.0 + 50.0 * np.sin(xx / 6.0) * np.cos(yy / 7.0)
+    data_u8 = np.stack(
+        [
+            np.clip(np.rint(base + 15.0 * z), 0, 255).astype(np.uint8)
+            for z in range(4)
+        ],
+        axis=0,
+    )[np.newaxis, ...]
+    cmap = rng.normal(0.0, 1.0, size=(2, 4, 10, 10)).astype(np.float32)
+
+    def _run(use_jax, vols, box, dtype, downsample=1, mask_fn=None):
+      cfg = warp_processor.WarpByMap.Config(
+          data_volinfo='data',
+          map_volinfo='map',
+          stride=8.0,
+          downsample=downsample,
+          interpolation='linear',
+          mask_configs='dummy' if mask_fn is not None else None,
+          use_jax=use_jax,
+      )
+      proc = _TestWarpByMap(cfg, vols, mask_fn=mask_fn)
+      proc.set_effective_subvol_and_overlap(box.size, (0, 0, 0))
+      inp = subvolume.Subvolume(
+          np.zeros((1, box.size[2], box.size[1], box.size[0]), dtype=dtype),
+          box,
+      )
+      return proc.process(inp)[0].data
+
+    # 1. Full Z-aligned batch (downsample=1 and downsample=2) + mask parity.
+    full_dbox = bounding_box.BoundingBox(start=(0, 0, 0), size=(64, 64, 4))
+    full_mbox = bounding_box.BoundingBox(start=(0, 0, 0), size=(10, 10, 4))
+    vols_full = {
+        'data': _InMemoryVol(data_u8, full_dbox),
+        'map': _InMemoryVol(cmap, full_mbox),
+    }
+    for ds in (1, 2):
+      out_box = bounding_box.BoundingBox(
+          start=(8 // ds, 8 // ds, 0), size=(48 // ds, 48 // ds, 4)
+      )
+      cpu_out = _run(False, vols_full, out_box, np.uint8, downsample=ds)
+      jax_out = _run(True, vols_full, out_box, np.uint8, downsample=ds)
+      self.assertEqual(jax_out.shape, cpu_out.shape)
+      mae = float(
+          np.mean(
+              np.abs(jax_out.astype(np.float32) - cpu_out.astype(np.float32))
+          )
+      )
+      self.assertLess(mae, 1.5)
+
+    def _mask_box(b: bounding_box.BoundingBox) -> np.ndarray:
+      m = np.zeros((b.size[2], b.size[1], b.size[0]), dtype=bool)
+      m[:, 12:24, 12:24] = True
+      return m
+
+    out_box_1x = bounding_box.BoundingBox(start=(8, 8, 0), size=(48, 48, 4))
+    jax_masked = _run(True, vols_full, out_box_1x, np.uint8, mask_fn=_mask_box)
+    cpu_masked = _run(False, vols_full, out_box_1x, np.uint8, mask_fn=_mask_box)
+    mae_masked = float(
+        np.mean(
+            np.abs(
+                jax_masked.astype(np.float32) - cpu_masked.astype(np.float32)
+            )
+        )
+    )
+    self.assertLess(mae_masked, 1.5)
+
+    # 2. Head & tail Z-clipping on map_vol / data_vol matches CPU without shift.
+    clipped_vols = {
+        'data': _InMemoryVol(
+            data_u8[:, :2],
+            bounding_box.BoundingBox(start=(0, 0, 2), size=(64, 64, 2)),
+        ),
+        'map': _InMemoryVol(
+            cmap[:, :2],
+            bounding_box.BoundingBox(start=(0, 0, 2), size=(10, 10, 2)),
+        ),
+    }
+    for z_start in (0, 1):  # z_start=0 -> head clip; z_start=1 -> head+tail
+      clip_box = bounding_box.BoundingBox(
+          start=(8, 8, z_start), size=(48, 48, 4)
+      )
+      cpu_clip = _run(False, clipped_vols, clip_box, np.uint8)
+      jax_clip = _run(True, clipped_vols, clip_box, np.uint8)
+      self.assertEqual(jax_clip.shape, cpu_clip.shape)
+      # Unmapped leading/trailing Z slices remain zero (no silent Z shift).
+      np.testing.assert_array_equal(jax_clip[:, : 2 - z_start], 0)
+      np.testing.assert_array_equal(cpu_clip[:, : 2 - z_start], 0)
+      if z_start == 1:
+        np.testing.assert_array_equal(jax_clip[:, 3:], 0)
+        np.testing.assert_array_equal(cpu_clip[:, 3:], 0)
+      mae = float(
+          np.mean(
+              np.abs(jax_clip.astype(np.float32) - cpu_clip.astype(np.float32))
+          )
+      )
+      self.assertLess(mae, 1.5)
+
+    # 3. Float32 downsampling preserves fractional values and replaces NaNs on
+    # both CPU and JAX.
+    data_f32 = data_u8.astype(np.float32) / 255.0
+    data_f32[0, :, 10:12, 10:12] = np.nan
+    vols_f32 = {
+        'data': _InMemoryVol(data_f32, full_dbox),
+        'map': _InMemoryVol(cmap, full_mbox),
+    }
+    out_box_2x = bounding_box.BoundingBox(start=(0, 0, 0), size=(32, 32, 4))
+    cpu_f32 = _run(False, vols_f32, out_box_2x, np.float32, downsample=2)
+    jax_f32 = _run(True, vols_f32, out_box_2x, np.float32, downsample=2)
+    self.assertTrue(np.all(np.isfinite(cpu_f32)))
+    self.assertTrue(np.all(np.isfinite(jax_f32)))
+    self.assertTrue(np.any(np.abs(cpu_f32 - np.round(cpu_f32)) > 0.1))
+    sl_2x = np.s_[:, :, 2:-2, 2:-2]
+    self.assertLess(
+        float(np.mean(np.abs(cpu_f32[sl_2x] - jax_f32[sl_2x]))), 1e-2
+    )
+
+    # 4. Unmapped / all-NaN multi-Z subvolumes short-circuit without Z fallback
+    # reads, and Z-clipped subvolumes stay Z-batched (single map read) even
+    # under asymmetric data/map Z bounds.
+    nan_vols = {
+        'data': _InMemoryVol(data_u8, full_dbox),
+        'map': _InMemoryVol(np.full_like(cmap, np.nan), full_mbox),
+    }
+    for test_vols, test_box in (
+        (nan_vols, out_box_1x),
+        (
+            vols_full,
+            bounding_box.BoundingBox(start=(8, 8, 100), size=(48, 48, 4)),
+        ),
+    ):
+      cfg = warp_processor.WarpByMap.Config(
+          data_volinfo='data',
+          map_volinfo='map',
+          stride=8.0,
+          interpolation='linear',
+          use_jax=True,
+      )
+      proc = _TestWarpByMap(cfg, test_vols)
+      proc.set_effective_subvol_and_overlap(test_box.size, (0, 0, 0))
+      inp = subvolume.Subvolume(
+          np.zeros((1, 4, 48, 48), dtype=np.uint8), test_box
+      )
+      with mock.patch.object(
+          proc, '_get_map_for_box', wraps=proc._get_map_for_box
+      ) as spy:
+        out = proc.process(inp)[0].data
+      np.testing.assert_array_equal(out, 0)
+      self.assertEqual(spy.call_count, 1)
+
+    asym_vols_list = [
+        {
+            'data': clipped_vols['data'],
+            'map': vols_full['map'],
+        },
+        {
+            'data': vols_full['data'],
+            'map': clipped_vols['map'],
+        },
+    ]
+    for asym_vols in asym_vols_list:
+      clip_box = bounding_box.BoundingBox(start=(8, 8, 1), size=(48, 48, 4))
+      cpu_asym = _run(False, asym_vols, clip_box, np.uint8)
+      cfg = warp_processor.WarpByMap.Config(
+          data_volinfo='data',
+          map_volinfo='map',
+          stride=8.0,
+          interpolation='linear',
+          use_jax=True,
+      )
+      proc = _TestWarpByMap(cfg, asym_vols)
+      proc.set_effective_subvol_and_overlap(clip_box.size, (0, 0, 0))
+      inp = subvolume.Subvolume(
+          np.zeros((1, 4, 48, 48), dtype=np.uint8), clip_box
+      )
+      with mock.patch.object(
+          proc, '_get_map_for_box', wraps=proc._get_map_for_box
+      ) as spy:
+        jax_asym = proc.process(inp)[0].data
+      self.assertEqual(spy.call_count, 1)
+      np.testing.assert_array_equal(jax_asym[:, :1], 0)
+      np.testing.assert_array_equal(jax_asym[:, 3:], 0)
+      mae = float(
+          np.mean(
+              np.abs(jax_asym.astype(np.float32) - cpu_asym.astype(np.float32))
+          )
+      )
+      self.assertLess(mae, 1.5)
+
+    # 5. Exceeding _MAX_JAX_BATCH_PIXELS splits cleanly along Z.
+    with mock.patch.object(warp_processor, '_MAX_JAX_BATCH_PIXELS', 1):
+      jax_split = _run(True, vols_full, out_box_1x, np.uint8)
+    cpu_ref = _run(False, vols_full, out_box_1x, np.uint8)
+    mae_split = float(
+        np.mean(
+            np.abs(jax_split.astype(np.float32) - cpu_ref.astype(np.float32))
+        )
+    )
+    self.assertLess(mae_split, 1.5)
+
+  def test_warp_subvolume_downsample_cpu_jax_parity(self):
+    rng = np.random.default_rng(123)
+    yy, xx = np.mgrid[:64, :64].astype(np.float32)
+    base = 120.0 + 50.0 * np.sin(xx / 6.0) * np.cos(yy / 7.0)
+    image = np.stack(
+        [
+            np.clip(np.rint(base + 10.0 * z), 0, 255).astype(np.uint8)
+            for z in range(3)
+        ],
+        axis=0,
+    )[np.newaxis, ...]
+    img_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(64, 64, 3))
+    map_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(10, 10, 3))
+    out_box = bounding_box.BoundingBox(start=(8, 8, 0), size=(48, 48, 3))
+    cmap = rng.normal(0.0, 1.0, size=(2, 3, 10, 10)).astype(np.float32)
+
+    cpu_ds = warp.warp_subvolume(
+        image, img_box, cmap, map_box, 8.0, out_box, 'linear',
+        backend='cpu', downsample=2,
+    )
+    jax_ds = warp.warp_subvolume(
+        image, img_box, cmap, map_box, 8.0, out_box, 'linear',
+        backend='jax', downsample=2,
+    )
+    self.assertEqual(cpu_ds.shape, (1, 3, 24, 24))
+    self.assertEqual(jax_ds.shape, (1, 3, 24, 24))
+    mae = float(
+        np.mean(np.abs(cpu_ds.astype(np.float32) - jax_ds.astype(np.float32)))
+    )
+    self.assertLess(mae, 1.5)
+
+    # Fractional [0, 1] float32 values are preserved without rounding on CPU
+    # and match the JAX backend (including NaN replacement and odd sizes).
+    image_f32 = image.astype(np.float32) / 255.0
+    image_f32[0, :, 12:14, 12:14] = np.nan
+    odd_out_box = bounding_box.BoundingBox(start=(8, 8, 0), size=(47, 49, 3))
+    cpu_f32 = warp.warp_subvolume(
+        image_f32, img_box, cmap, map_box, 8.0, odd_out_box, 'linear',
+        backend='cpu', downsample=2,
+    )
+    jax_f32 = warp.warp_subvolume(
+        image_f32, img_box, cmap, map_box, 8.0, odd_out_box, 'linear',
+        backend='jax', downsample=2,
+    )
+    self.assertEqual(cpu_f32.shape, (1, 3, 24, 23))
+    self.assertEqual(jax_f32.shape, (1, 3, 24, 23))
+    self.assertEqual(cpu_f32.dtype, np.float32)
+    self.assertEqual(jax_f32.dtype, np.float32)
+    self.assertTrue(np.all(np.isfinite(cpu_f32)))
+    self.assertTrue(np.all(np.isfinite(jax_f32)))
+    self.assertTrue(np.any(np.abs(cpu_f32 - np.round(cpu_f32)) > 0.1))
+    self.assertLess(float(np.mean(np.abs(cpu_f32 - jax_f32))), 1e-2)
+
+    # uint16, int16 (including negative values), and float64 match across
+    # CPU and JAX backends when downsampling.
+    dtype_cases = [
+        (np.uint16, image.astype(np.uint16) * 200, 300.0),
+        (np.int16, (image.astype(np.int16) - 128) * 100, 150.0),
+        (np.float64, image.astype(np.float64) / 255.0, 1e-2),
+    ]
+    for dtype, arr, max_mae in dtype_cases:
+      with self.subTest(dtype=dtype):
+        cpu_arr = warp.warp_subvolume(
+            arr, img_box, cmap, map_box, 8.0, out_box, 'linear',
+            backend='cpu', downsample=2,
+        )
+        jax_arr = warp.warp_subvolume(
+            arr, img_box, cmap, map_box, 8.0, out_box, 'linear',
+            backend='jax', downsample=2,
+        )
+        self.assertEqual(cpu_arr.dtype, dtype)
+        self.assertEqual(jax_arr.dtype, dtype)
+        self.assertEqual(cpu_arr.shape, (1, 3, 24, 24))
+        self.assertEqual(jax_arr.shape, (1, 3, 24, 24))
+        self.assertLess(
+            float(
+                np.mean(
+                    np.abs(
+                        cpu_arr.astype(np.float64) - jax_arr.astype(np.float64)
+                    )
+                )
+            ),
+            max_mae,
+        )
+
+    # All-NaN coordinate map returns downsampled zero shape on both backends.
+    nan_cmap = np.full_like(cmap, np.nan)
+    for backend in ('cpu', 'jax'):
+      out = warp.warp_subvolume(
+          image, img_box, nan_cmap, map_box, 8.0, out_box,
+          backend=backend, downsample=2,
+      )
+      self.assertEqual(out.shape, (1, 3, 24, 24))
+      np.testing.assert_array_equal(out, 0)
+
+    # Unsupported dtype and invalid downsample raise consistent errors.
+    seg = image.astype(np.uint64)
+    for backend in ('cpu', 'jax'):
+      with self.assertRaises(NotImplementedError):
+        warp.warp_subvolume(
+            seg, img_box, cmap, map_box, 8.0, out_box,
+            backend=backend, downsample=2,
+        )
+      with self.assertRaises(ValueError):
+        warp.warp_subvolume(
+            image, img_box, cmap, map_box, 8.0, out_box,
+            backend=backend, downsample=0,
+        )
+
 
 if __name__ == '__main__':
   absltest.main()
