@@ -17,12 +17,15 @@
 from collections.abc import Callable, Sequence
 from concurrent import futures
 import dataclasses
+import functools as ft
 from typing import Any
 from connectomics.common import bounding_box
 from connectomics.common import box_generator
 from connectomics.segmentation import labels
 # pylint:disable=g-import-not-at-top
 import cv2 as cv
+import jax
+import jax.numpy as jnp
 import numpy as np
 from scipy import ndimage
 import skimage.exposure
@@ -194,9 +197,10 @@ def warp_subvolume(
     map_box: bounding_box.BoundingBox,
     stride: float,
     out_box: bounding_box.BoundingBox,
-    interpolation: str | None = None,
+    interpolation: str | int | None = None,
     offset: float = 0.0,
     parallelism: int = 1,
+    backend: str = 'cpu',
 ) -> np.ndarray:
   """Warps a subvolume of data according to a coordinate map.
 
@@ -218,10 +222,27 @@ def warp_subvolume(
     offset: (deprecated, do not use) non-zero values necessary to reproduce some
       old renders
     parallelism: number of threads to use for warping sections
+    backend: execution backend: `'cpu'` (OpenCV `cv.remap`, default), `'jax'`
+      (batched JAX resampling), or `'auto'` (`'jax'` on GPU, `'cpu'` otherwise)
 
   Returns:
     warped image covering 'out_box'
   """
+  if backend == 'jax' or (backend == 'auto' and is_gpu_backend()):
+    return warp_subvolume_jax(
+        image,
+        image_box,
+        coord_map,
+        map_box,
+        stride,
+        out_box,
+        interpolation=interpolation,
+        offset=offset,
+    )
+  if backend not in ('cpu', 'auto'):
+    raise ValueError(
+        f'Unsupported backend {backend!r}. Expected "cpu", "jax", or "auto".'
+    )
 
   orig_dtype = image.dtype
   warped_shape = [image.shape[0]] + list(out_box.size[::-1])
@@ -874,3 +895,407 @@ def warp_points(
   ret[:, 0] = dx
   ret[:, 1] = dy
   return ret
+
+
+def is_gpu_backend() -> bool:
+  """Returns True if JAX's default backend is a GPU accelerator."""
+  return jax.default_backend() == 'gpu'
+
+
+def _normalize_jax_interpolation(
+    interpolation: str | int | None, is_uint64: bool
+) -> str:
+  """Maps string or OpenCV interpolation specs to canonical JAX kernel names."""
+  if is_uint64:
+    return 'nearest'
+  if interpolation is None:
+    return 'lanczos'
+  if isinstance(interpolation, str):
+    key = interpolation.lower()
+    if key in ('nearest', 'linear', 'cubic', 'lanczos'):
+      return key
+    raise ValueError(
+        f'Unsupported interpolation {interpolation!r}. Expected "nearest",'
+        ' "linear", "cubic", or "lanczos".'
+    )
+  cv_to_name = {
+      cv.INTER_NEAREST: 'nearest',
+      cv.INTER_LINEAR: 'linear',
+      cv.INTER_CUBIC: 'cubic',
+      cv.INTER_LANCZOS4: 'lanczos',
+  }
+  if interpolation in cv_to_name:
+    return cv_to_name[interpolation]
+  raise ValueError(f'Unsupported OpenCV interpolation enum: {interpolation!r}')
+
+
+def _cubic_weights_jax(t: jax.Array) -> tuple[jax.Array, ...]:
+  """OpenCV-style bicubic weights (a = -0.75) for offsets (-1, 0, 1, 2)."""
+  a = -0.75
+  t2 = t * t
+  t3 = t2 * t
+  w0 = a * (t3 - 2.0 * t2 + t)
+  w1 = (a + 2.0) * t3 - (a + 3.0) * t2 + 1.0
+  w2 = -(a + 2.0) * t3 + (2.0 * a + 3.0) * t2 - a * t
+  w3 = -a * (t3 - t2)
+  return (w0, w1, w2, w3)
+
+
+def _lanczos4_weights_jax(t: jax.Array) -> tuple[jax.Array, ...]:
+  """Normalized 8-tap Lanczos-4 weights for offsets (-3, -2, -1, 0, 1, 2, 3, 4)."""
+  ws = []
+  w_sum = jnp.zeros_like(t)
+  for d in (-3, -2, -1, 0, 1, 2, 3, 4):
+    x = float(d) - t
+    w = jnp.sinc(x) * jnp.sinc(x * 0.25) * (jnp.abs(x) < 4.0)
+    ws.append(w)
+    w_sum = w_sum + w
+  inv_sum = 1.0 / jnp.maximum(w_sum, 1e-8)
+  return tuple(w * inv_sum for w in ws)
+
+
+def _sample_nearest_2d_jax(
+    img_2d: jax.Array,
+    src_x: jax.Array,
+    src_y: jax.Array,
+    finite: jax.Array,
+) -> jax.Array:
+  """Nearest-neighbor 2D resampling preserving `img_2d.dtype`."""
+  th, tw = img_2d.shape
+  ix = jnp.rint(jnp.where(finite, src_x, -1.0)).astype(jnp.int32)
+  iy = jnp.rint(jnp.where(finite, src_y, -1.0)).astype(jnp.int32)
+  in_b = finite & (ix >= 0) & (ix < tw) & (iy >= 0) & (iy < th)
+  sampled = img_2d[jnp.clip(iy, 0, th - 1), jnp.clip(ix, 0, tw - 1)]
+  return jnp.where(in_b, sampled, jnp.asarray(0, dtype=img_2d.dtype))
+
+
+def _sample_separable_2d_jax(
+    img_2d: jax.Array,
+    ix0: jax.Array,
+    iy0: jax.Array,
+    wx: Sequence[jax.Array],
+    wy: Sequence[jax.Array],
+    offsets: Sequence[int],
+) -> jax.Array:
+  """Resamples `img_2d` with a separable 2D filter over integer `offsets`."""
+  th, tw = img_2d.shape
+  xs = tuple(jnp.clip(ix0 + d, 0, tw - 1) for d in offsets)
+  acc = jnp.zeros_like(wx[0])
+  for w_y, dy in zip(wy, offsets, strict=True):
+    yr = jnp.clip(iy0 + dy, 0, th - 1)
+    # Gather directly from native dtype (e.g. uint8) to cut HBM traffic 4x.
+    row_val = wx[0] * img_2d[yr, xs[0]].astype(jnp.float32)
+    for w_x, x_c in zip(wx[1:], xs[1:], strict=True):
+      row_val = row_val + w_x * img_2d[yr, x_c].astype(jnp.float32)
+    acc = acc + w_y * row_val
+  return acc
+
+
+def _sample_linear_2d_jax(
+    img_2d: jax.Array,
+    ix0: jax.Array,
+    iy0: jax.Array,
+    fx: jax.Array,
+    fy: jax.Array,
+) -> jax.Array:
+  """Bilinear 2D resampling."""
+  return _sample_separable_2d_jax(
+      img_2d, ix0, iy0, (1.0 - fx, fx), (1.0 - fy, fy), (0, 1)
+  )
+
+
+def _sample_cubic_2d_jax(
+    img_2d: jax.Array,
+    ix0: jax.Array,
+    iy0: jax.Array,
+    fx: jax.Array,
+    fy: jax.Array,
+) -> jax.Array:
+  """OpenCV-style bicubic 2D resampling."""
+  return _sample_separable_2d_jax(
+      img_2d,
+      ix0,
+      iy0,
+      _cubic_weights_jax(fx),
+      _cubic_weights_jax(fy),
+      (-1, 0, 1, 2),
+  )
+
+
+def _sample_lanczos_2d_jax(
+    img_2d: jax.Array,
+    ix0: jax.Array,
+    iy0: jax.Array,
+    fx: jax.Array,
+    fy: jax.Array,
+) -> jax.Array:
+  """8-tap Lanczos-4 2D resampling."""
+  return _sample_separable_2d_jax(
+      img_2d,
+      ix0,
+      iy0,
+      _lanczos4_weights_jax(fx),
+      _lanczos4_weights_jax(fy),
+      (-3, -2, -1, 0, 1, 2, 3, 4),
+  )
+
+
+def _sample_channel_2d_jax(
+    img_2d: jax.Array,
+    src_x: jax.Array,
+    src_y: jax.Array,
+    interpolation: str,
+) -> jax.Array:
+  """Resamples a single 2D channel at floating-point `(src_x, src_y)` coords."""
+  finite = jnp.isfinite(src_x) & jnp.isfinite(src_y)
+  if interpolation == 'nearest':
+    return _sample_nearest_2d_jax(img_2d, src_x, src_y, finite)
+
+  th, tw = img_2d.shape
+  sx = jnp.where(finite, src_x, -1.0)
+  sy = jnp.where(finite, src_y, -1.0)
+  in_b = (
+      finite
+      & (sx >= 0.0)
+      & (sx <= float(tw - 1))
+      & (sy >= 0.0)
+      & (sy <= float(th - 1))
+  )
+  ix0 = jnp.floor(sx).astype(jnp.int32)
+  iy0 = jnp.floor(sy).astype(jnp.int32)
+  fx = sx - ix0.astype(jnp.float32)
+  fy = sy - iy0.astype(jnp.float32)
+
+  samplers = {
+      'linear': _sample_linear_2d_jax,
+      'cubic': _sample_cubic_2d_jax,
+      'lanczos': _sample_lanczos_2d_jax,
+  }
+  if interpolation not in samplers:
+    raise ValueError(f'Unsupported interpolation: {interpolation!r}')
+  return jnp.where(in_b, samplers[interpolation](img_2d, ix0, iy0, fx, fy), 0.0)
+
+
+def _quantize_warped_jax(arr: jax.Array, target_dtype: np.dtype) -> jax.Array:
+  """Casts float32 warped output to target integer or float dtype on device."""
+  if arr.dtype == target_dtype:
+    return arr
+  if np.issubdtype(target_dtype, np.integer):
+    info = np.iinfo(target_dtype)
+    hi = float(info.max)
+    if np.issubdtype(arr.dtype, np.floating):
+      f_type = np.dtype(arr.dtype).type
+      hi_f = f_type(info.max)
+      if int(hi_f) > info.max:
+        hi_f = np.nextafter(hi_f, f_type(0.0))
+      hi = float(hi_f)
+    return jnp.clip(jnp.rint(arr), float(info.min), hi).astype(target_dtype)
+  return arr.astype(target_dtype)
+
+
+def _axis_to_device(
+    axis: _CvRemapAxis | None,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
+  """Transfers a 1D separable remap axis table to device arrays."""
+  if axis is None:
+    return None, None, None
+  return (
+      jnp.asarray(axis.idx, dtype=jnp.int32),
+      jnp.asarray(axis.w0, dtype=jnp.float32),
+      jnp.asarray(axis.w1, dtype=jnp.float32),
+  )
+
+
+@ft.partial(
+    jax.jit,
+    static_argnames=('out_hw', 'interpolation', 'target_dtype'),
+)
+def _warp_subvolume_batch_jax(
+    imgs_b: jax.Array,
+    abs_maps_b: jax.Array,
+    x_idx: jax.Array | None,
+    x_w0: jax.Array | None,
+    x_w1: jax.Array | None,
+    y_idx: jax.Array | None,
+    y_w0: jax.Array | None,
+    y_w1: jax.Array | None,
+    *,
+    out_hw: tuple[int, int],
+    interpolation: str,
+    target_dtype: np.dtype,
+) -> jax.Array:
+  """Warps a Z-batch `[B, C, H, W]` on device via per-section `lax.scan`."""
+
+  def _upsample_ch(ch: jax.Array) -> jax.Array:
+    sub = ch
+    if x_idx is not None:
+      assert x_w0 is not None and x_w1 is not None
+      sub = sub[:, x_idx] * x_w0 + sub[:, x_idx + 1] * x_w1
+    if y_idx is not None:
+      assert y_w0 is not None and y_w1 is not None
+      sub = sub[y_idx, :] * y_w0 + sub[y_idx + 1, :] * y_w1
+    return jnp.broadcast_to(sub, out_hw)
+
+  def _warp_section(_, pair):
+    img_c, map_2 = pair
+    src_x = _upsample_ch(map_2[0])
+    src_y = _upsample_ch(map_2[1])
+    w_1x = jax.vmap(
+        lambda ch: _sample_channel_2d_jax(ch, src_x, src_y, interpolation)
+    )(img_c)
+    return None, _quantize_warped_jax(w_1x, target_dtype)
+
+  # Scan across Z slices so peak VRAM is bounded by a single section (~1 GiB
+  # even for 64-tap Lanczos-4 on 4096x4096) while keeping the full Z-stack in
+  # one compiled XLA kernel.
+  _, stacked = jax.lax.scan(_warp_section, None, (imgs_b, abs_maps_b))
+  return stacked
+
+
+def warp_subvolume_jax(
+    image: np.ndarray | jax.Array,
+    image_box: bounding_box.BoundingBox,
+    coord_map: np.ndarray | jax.Array,
+    map_box: bounding_box.BoundingBox,
+    stride: float,
+    out_box: bounding_box.BoundingBox,
+    interpolation: str | int | None = None,
+    offset: float = 0.0,
+    max_batch_pixels: int = 300_000_000,
+) -> np.ndarray:
+  """Warps a `[C, Z, H, W]` subvolume on JAX.
+
+  Batches active Z sections onto the accelerator (GPU), upsamples the inverse
+  coordinate map on device using the exact separable linear grid of
+  `warp_subvolume`, and resamples with Lanczos-4 / cubic / linear / nearest.
+
+  `uint64` segmentation volumes are warped natively via exact 64-bit
+  nearest-neighbor gather (split into two `uint32` channels on device) with no
+  contiguous relabeling overhead.
+
+  Note: For linear/cubic/Lanczos-4, out-of-bounds coordinates outside
+  `[0, W - 1] x [0, H - 1]` are zero-filled while kernel taps for in-bounds
+  border pixels are clamped to the image boundary (replicate), differing
+  slightly on the 1-3 px image rim from OpenCV's default `BORDER_CONSTANT=0`.
+
+  Args:
+    image: `[C, Z, H, W]` source subvolume (NumPy array or device `jax.Array`)
+    image_box: bounding box of `image`
+    coord_map: `[2, Z, hm, wm]` relative inverse coordinate map
+    map_box: bounding box of `coord_map`
+    stride: pixel stride of `coord_map`
+    out_box: target 1x bounding box to render
+    interpolation: `'lanczos'` (default for images), `'cubic'`, `'linear'`,
+      `'nearest'` (forced for `uint64`), or corresponding OpenCV `INTER_*` enum
+    offset: legacy coordinate offset (same semantics as `warp_subvolume`)
+    max_batch_pixels: maximum warped output pixels per device Z-batch
+
+  Returns:
+    Warped NumPy array of shape `[C, Z, out_h, out_w]` matching `image.dtype`.
+  """
+  orig_dtype = np.dtype(image.dtype)
+  if orig_dtype == np.int64 and not jax.config.jax_enable_x64:
+    raise ValueError(
+        'int64 warping requires jax_enable_x64=True; for 64-bit segmentation'
+        ' labels, use uint64.'
+    )
+  is_uint64 = orig_dtype == np.uint64
+  n_ch, n_z = int(image.shape[0]), int(out_box.size[2])
+  out_h, out_w = int(out_box.size[1]), int(out_box.size[0])
+  if (
+      n_ch == 0
+      or n_z == 0
+      or out_h == 0
+      or out_w == 0
+      or int(image.shape[1]) == 0
+      or int(image.shape[2]) == 0
+      or int(image.shape[3]) == 0
+  ):
+    return np.zeros((n_ch, n_z, out_h, out_w), dtype=orig_dtype)
+
+  interp_name = _normalize_jax_interpolation(interpolation, is_uint64)
+  coord_map_np = np.asarray(coord_map)
+  image_np = np.asarray(image)
+  output = np.zeros((n_ch, n_z, out_h, out_w), dtype=orig_dtype)
+
+  all_nan_z = np.all(np.isnan(coord_map_np), axis=(0, 2, 3))
+  z_lim = min(int(image_np.shape[1]), int(coord_map_np.shape[1]), n_z)
+  active_zs = [z for z in range(z_lim) if not all_nan_z[z]]
+  if not active_zs:
+    return output
+
+  abs_map, grid = _prepare_cv_remap(
+      coord_map_np, map_box, image_box, out_box, stride, offset
+  )
+  y_sl = slice(None) if grid.y_axis is None else grid.y_axis.sl
+  x_sl = slice(None) if grid.x_axis is None else grid.x_axis.sl
+  # Slice to active map window and transpose to [Z, 2, hm_sub, wm_sub] float32.
+  abs_sub = np.transpose(
+      abs_map[:, :, y_sl, x_sl].astype(np.float32, copy=False), (1, 0, 2, 3)
+  )
+
+  x_idx_dev, x_w0_dev, x_w1_dev = _axis_to_device(grid.x_axis)
+  y_idx_dev, y_w0_dev, y_w1_dev = _axis_to_device(grid.y_axis)
+
+  if is_uint64:
+    # Split uint64 into two uint32 halves along the channel axis so exact 64-bit
+    # nearest-neighbor gather works regardless of jax_enable_x64.
+    img_u32 = (
+        np.ascontiguousarray(image_np)
+        .view(np.uint32)
+        .reshape(
+            n_ch, image_np.shape[1], image_np.shape[2], image_np.shape[3], 2
+        )
+    )
+    img_zchw = np.transpose(img_u32, (1, 0, 4, 2, 3)).reshape(
+        image_np.shape[1], n_ch * 2, image_np.shape[2], image_np.shape[3]
+    )
+    work_dtype = np.dtype(np.uint32)
+  else:
+    img_zchw = np.transpose(image_np, (1, 0, 2, 3))
+    work_dtype = np.dtype(orig_dtype)
+
+  eff_ch = n_ch * 2 if is_uint64 else n_ch
+  px_per_sec = max(out_h * out_w * eff_ch, 1)
+  eff_bs = max(1, min(len(active_zs), max_batch_pixels // px_per_sec))
+
+  for st in range(0, len(active_zs), eff_bs):
+    chunk_zs = active_zs[st : st + eff_bs]
+    c_len = len(chunk_zs)
+    imgs_b = img_zchw[chunk_zs]
+    maps_b = abs_sub[chunk_zs]
+    if c_len < eff_bs and len(active_zs) > eff_bs:
+      pad_n = eff_bs - c_len
+      imgs_b = np.pad(imgs_b, ((0, pad_n), (0, 0), (0, 0), (0, 0)), mode='edge')
+      maps_b = np.pad(maps_b, ((0, pad_n), (0, 0), (0, 0), (0, 0)), mode='edge')
+
+    res_dev = _warp_subvolume_batch_jax(
+        jnp.asarray(imgs_b),
+        jnp.asarray(maps_b),
+        x_idx_dev,
+        x_w0_dev,
+        x_w1_dev,
+        y_idx_dev,
+        y_w0_dev,
+        y_w1_dev,
+        out_hw=(out_h, out_w),
+        interpolation=interp_name,
+        target_dtype=work_dtype,
+    )
+    valid_b = np.asarray(jax.device_get(res_dev[:c_len]))
+    if is_uint64:
+      valid_b = (
+          np.ascontiguousarray(
+              np.transpose(
+                  valid_b.reshape(c_len, n_ch, 2, out_h, out_w),
+                  (1, 0, 3, 4, 2),
+              )
+          )
+          .view(np.uint64)
+          .reshape(n_ch, c_len, out_h, out_w)
+      )
+      output[:, chunk_zs, :, :] = valid_b
+    else:
+      output[:, chunk_zs, :, :] = np.transpose(valid_b, (1, 0, 2, 3))
+
+  return output

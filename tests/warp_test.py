@@ -732,6 +732,237 @@ class WarpTest(absltest.TestCase):
       self.assertGreater(overlap_val, 100)
       self.assertLess(overlap_val, 200)
 
+  def test_warp_subvolume_jax_matches_cpu(self):
+    rng = np.random.default_rng(77)
+    yy, xx = np.mgrid[:96, :112].astype(np.float32)
+    base_img = (
+        127.0
+        + 60.0 * np.sin(xx / 7.0) * np.cos(yy / 9.0)
+        + 25.0 * np.sin((xx + yy) / 11.0)
+    )
+    image = np.stack(
+        [
+            np.clip(np.rint(base_img + 10.0 * z), 0, 255).astype(np.uint8)
+            for z in range(3)
+        ],
+        axis=0,
+    )[np.newaxis, ...]
+    image_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(112, 96, 3))
+    map_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(14, 12, 3))
+    out_box = bounding_box.BoundingBox(start=(8, 8, 0), size=(80, 64, 3))
+    stride = 8.0
+    coord_map = rng.normal(0.0, 1.5, size=(2, 3, 12, 14)).astype(np.float32)
+
+    for interp in ('nearest', 'linear', 'cubic', 'lanczos'):
+      with self.subTest(interp=interp):
+        ref = warp.warp_subvolume(
+            image,
+            image_box,
+            coord_map,
+            map_box,
+            stride,
+            out_box,
+            interpolation=interp,
+            backend='cpu',
+        )
+        got = warp.warp_subvolume(
+            image,
+            image_box,
+            coord_map,
+            map_box,
+            stride,
+            out_box,
+            interpolation=interp,
+            backend='jax',
+        )
+        self.assertEqual(got.shape, ref.shape)
+        self.assertEqual(got.dtype, ref.dtype)
+        # Interior pixels match OpenCV closely (<= 1.5 gray level MAE).
+        sl = np.s_[:, :, 4:-4, 4:-4]
+        mae = float(
+            np.mean(
+                np.abs(got[sl].astype(np.float32) - ref[sl].astype(np.float32))
+            )
+        )
+        self.assertLess(mae, 1.5)
+
+    # Native 64-bit segmentation warping preserves large > 2^32 IDs exactly.
+    seg = np.full((1, 2, 64, 80), np.uint64(1 << 40), dtype=np.uint64)
+    seg[0, :, 16:48, 20:60] = np.uint64((1 << 42) + 123456789)
+    seg_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(80, 64, 2))
+    seg_map_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(10, 8, 2))
+    seg_out_box = bounding_box.BoundingBox(start=(4, 4, 0), size=(64, 48, 2))
+    seg_cmap = np.zeros((2, 2, 8, 10), dtype=np.float32)
+    seg_cmap[0] = 2.0
+    seg_cmap[1] = -1.0
+    seg_cpu = warp.warp_subvolume(
+        seg, seg_box, seg_cmap, seg_map_box, 8.0, seg_out_box, backend='cpu'
+    )
+    seg_jax = warp.warp_subvolume_jax(
+        seg, seg_box, seg_cmap, seg_map_box, 8.0, seg_out_box
+    )
+    self.assertEqual(seg_jax.dtype, np.uint64)
+    np.testing.assert_array_equal(seg_jax, seg_cpu)
+
+  def test_warp_subvolume_jax_edges_and_multibatch(self):
+    rng = np.random.default_rng(88)
+    image = rng.integers(20, 230, size=(1, 4, 64, 80), dtype=np.uint8)
+    image_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(80, 64, 4))
+    map_box = bounding_box.BoundingBox(start=(0, 0, 0), size=(10, 8, 4))
+    out_box = bounding_box.BoundingBox(start=(4, 4, 0), size=(64, 48, 4))
+    cmap = rng.normal(0.0, 1.0, size=(2, 4, 8, 10)).astype(np.float32)
+    cmap[:, 2] = np.nan  # all-NaN Z slice
+
+    # Multi-batch chunking (max_batch_pixels forces batch size 1) + NaN slice.
+    full = warp.warp_subvolume_jax(
+        image, image_box, cmap, map_box, 8.0, out_box, interpolation='linear'
+    )
+    chunked = warp.warp_subvolume_jax(
+        image,
+        image_box,
+        cmap,
+        map_box,
+        8.0,
+        out_box,
+        interpolation='linear',
+        max_batch_pixels=64 * 48,
+    )
+    np.testing.assert_array_equal(chunked, full)
+    np.testing.assert_array_equal(chunked[:, 2], 0)
+
+    # All-NaN coord_map returns zeros without device failure.
+    nan_cmap = np.full_like(cmap, np.nan)
+    nan_out = warp.warp_subvolume_jax(
+        image, image_box, nan_cmap, map_box, 8.0, out_box
+    )
+    np.testing.assert_array_equal(nan_out, 0)
+
+    # Empty spatial dims on image return zeros cleanly (no XLA gather crash).
+    empty_spatial = np.zeros((1, 4, 0, 80), dtype=np.uint8)
+    out_empty = warp.warp_subvolume_jax(
+        empty_spatial, image_box, cmap, map_box, 8.0, out_box
+    )
+    self.assertEqual(out_empty.shape, (1, 4, 48, 64))
+    np.testing.assert_array_equal(out_empty, 0)
+
+    # image.shape[1] < out_box.size[2] zero-fills trailing Z slices cleanly.
+    short_out = warp.warp_subvolume_jax(
+        image[:, :2],
+        bounding_box.BoundingBox(start=(0, 0, 0), size=(80, 64, 2)),
+        cmap[:, :2],
+        bounding_box.BoundingBox(start=(0, 0, 0), size=(10, 8, 2)),
+        8.0,
+        out_box,
+        interpolation='linear',
+    )
+    self.assertEqual(short_out.shape, (1, 4, 48, 64))
+    np.testing.assert_array_equal(short_out[:, :2], full[:, :2])
+    np.testing.assert_array_equal(short_out[:, 2:], 0)
+
+  def test_warp_subvolume_jax_backend_dispatch_and_validation(self):
+    yy, xx = np.mgrid[:32, :32].astype(np.float32)
+    image = np.clip(
+        np.rint(120.0 + 50.0 * np.sin(xx / 4.0) * np.cos(yy / 5.0)), 0, 255
+    ).astype(np.uint8)[np.newaxis, np.newaxis, ...]
+    box = bounding_box.BoundingBox(start=(0, 0, 0), size=(32, 32, 1))
+    mbox = bounding_box.BoundingBox(start=(0, 0, 0), size=(4, 4, 1))
+    out_box = bounding_box.BoundingBox(start=(4, 4, 0), size=(24, 24, 1))
+    cmap = np.zeros((2, 1, 4, 4), dtype=np.float32)
+    cmap[0] = 0.75
+    cmap[1] = -0.25
+
+    with self.assertRaises(ValueError):
+      warp.warp_subvolume(image, box, cmap, mbox, 8.0, out_box, backend='bad')
+    with self.assertRaises(ValueError):
+      warp.warp_subvolume_jax(
+          image, box, cmap, mbox, 8.0, out_box, interpolation='unknown'
+      )
+    with self.assertRaises(ValueError):
+      warp.warp_subvolume_jax(
+          image, box, cmap, mbox, 8.0, out_box, interpolation=999
+      )
+    with self.assertRaises(ValueError):
+      warp.warp_subvolume_jax(
+          image.astype(np.int64), box, cmap, mbox, 8.0, out_box
+      )
+
+    with mock.patch.object(warp, 'is_gpu_backend', return_value=True):
+      with mock.patch.object(
+          warp, 'warp_subvolume_jax', wraps=warp.warp_subvolume_jax
+      ) as spy:
+        warp.warp_subvolume(
+            image, box, cmap, mbox, 8.0, out_box, backend='auto'
+        )
+        self.assertEqual(spy.call_count, 1)
+
+    with mock.patch.object(warp, 'is_gpu_backend', return_value=False):
+      with mock.patch.object(
+          warp, 'warp_subvolume_jax', wraps=warp.warp_subvolume_jax
+      ) as spy:
+        warp.warp_subvolume(
+            image, box, cmap, mbox, 8.0, out_box, backend='auto'
+        )
+        self.assertEqual(spy.call_count, 0)
+
+    # OpenCV enum interpolation matches string spec on JAX.
+    enum_out = warp.warp_subvolume_jax(
+        image,
+        box,
+        cmap,
+        mbox,
+        8.0,
+        out_box,
+        interpolation=warp.cv.INTER_LINEAR,
+    )
+    str_out = warp.warp_subvolume_jax(
+        image, box, cmap, mbox, 8.0, out_box, interpolation='linear'
+    )
+    np.testing.assert_array_equal(enum_out, str_out)
+
+    # Non-zero legacy offset matches OpenCV CPU closely on interior pixels.
+    cpu_off = warp.warp_subvolume(
+        image,
+        box,
+        cmap,
+        mbox,
+        8.0,
+        out_box,
+        interpolation='linear',
+        offset=0.5,
+        backend='cpu',
+    )
+    jax_off = warp.warp_subvolume(
+        image,
+        box,
+        cmap,
+        mbox,
+        8.0,
+        out_box,
+        interpolation='linear',
+        offset=0.5,
+        backend='jax',
+    )
+    sl = np.s_[:, :, 2:-2, 2:-2]
+    mae = float(
+        np.mean(
+            np.abs(
+                jax_off[sl].astype(np.float32) - cpu_off[sl].astype(np.float32)
+            )
+        )
+    )
+    self.assertLess(mae, 1.5)
+
+    # 32-bit integer values at iinfo.max do not overflow on float32 rounding.
+    for dt in (np.int32, np.uint32):
+      with self.subTest(dtype=dt):
+        max_val = np.iinfo(dt).max
+        hi_img = np.full((1, 1, 32, 32), max_val, dtype=dt)
+        hi_out = warp.warp_subvolume_jax(
+            hi_img, box, cmap, mbox, 8.0, out_box, interpolation='lanczos'
+        )
+        self.assertEqual(hi_out.dtype, dt)
+        self.assertTrue(np.all(hi_out[sl] > max_val // 2))
+
 
 if __name__ == '__main__':
   absltest.main()
