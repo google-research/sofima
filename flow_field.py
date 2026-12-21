@@ -1503,7 +1503,7 @@ class JAXMaskedXCorrWithStatsCalculator:
             None if cell is None else np.asarray(cell > 0),
         )
       s = geom_utils.query_integral_image(
-          _integral_image(mask_arr), psize_t, step_t
+          _integral_image(mask_arr), psize_t, step_t  # pyrefly: ignore[bad-argument-type]
       )
       inv_np = (s / np.prod(psize_t) >= max_masked)[out_sel]
       inv_sel = tuple(slice(0, d) for d in inv_np.shape)
